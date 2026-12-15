@@ -189,6 +189,13 @@ type Settings struct {
 	// hardlink, else copy), "symlink", "hardlink" or "copy".
 	LinkMode string
 
+	// HTTP2 enables HTTP/2 multiplexing. By default the downloader uses
+	// HTTP/1.1 so each concurrent range request gets its own TCP connection
+	// (and congestion window), which usually gives much higher throughput
+	// for large files on high-latency/lossy links than multiplexing all
+	// requests over a single HTTP/2 connection.
+	HTTP2 bool
+
 	// StallTimeout abandons and retries a transfer that delivers no data for
 	// this long (e.g. a connection that stays open but stops sending).
 	// Accepts duration strings: "60s", "2m". "0" disables the watchdog.

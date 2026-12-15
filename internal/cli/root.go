@@ -188,6 +188,7 @@ func newDownloadCmd(ctx context.Context, ro *RootOpts) *cobra.Command {
 	cmd.Flags().StringVar(&cfg.BackoffMax, "backoff-max", "10s", "Maximum retry backoff duration")
 	cmd.Flags().StringVar(&cfg.StallTimeout, "stall-timeout", "60s", "Retry a transfer that receives no data for this long (0 disables)")
 	cmd.Flags().StringVar(&cfg.LinkMode, "link-mode", "auto", "How cache entries refer to downloaded data: auto (symlink, else hardlink, else copy), symlink, hardlink, copy")
+	cmd.Flags().BoolVar(&cfg.HTTP2, "http2", false, "Use HTTP/2 multiplexing instead of one TCP connection per range request (HTTP/1.1 default is usually faster for large files)")
 	cmd.Flags().StringVar(&cfg.Endpoint, "endpoint", "", "Custom HuggingFace endpoint URL (e.g. https://hf-mirror.com)")
 	cmd.Flags().BoolVar(&cfg.NoManifest, "no-manifest", false, "Do not write hfd.yaml manifest file after download")
 	cmd.Flags().BoolVar(&cfg.NoFriendlyView, "no-friendly", false, "Do not create friendly view symlinks (models/, datasets/)")
@@ -486,6 +487,11 @@ func applySettingsDefaults(cmd *cobra.Command, ro *RootOpts, dst *hfdownloader.S
 	setStr("stall-timeout", func(v string) { dst.StallTimeout = v })
 	setStr("link-mode", func(v string) { dst.LinkMode = v })
 	setStr("endpoint", func(v string) { dst.Endpoint = v })
+	if !cmd.Flags().Changed("http2") {
+		if v, ok := cfg["http2"].(bool); ok {
+			dst.HTTP2 = v
+		}
+	}
 
 	if !cmd.Flags().Changed("token") && os.Getenv("HF_TOKEN") == "" {
 		if v, ok := cfg["token"]; ok && v != nil {
