@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"github.com/bodaay/HuggingFaceModelDownloader/pkg/hfdownloader"
 )
 
@@ -257,6 +259,67 @@ func TestLiveRendererCheckingProgress(t *testing.T) {
 	out3 := captureStdout(t, func() { lr.render() })
 	if !strings.Contains(out3, "checking") || !strings.Contains(out3, "40%") {
 		t.Errorf("real check progress missing:\n%q", out3)
+	}
+}
+
+func TestLiveRendererColumnLayout(t *testing.T) {
+	lr := &LiveRenderer{
+		job:      hfdownloader.Job{Repo: "owner/repo"},
+		cfg:      hfdownloader.Settings{Concurrency: 8, MaxActiveDownloads: 3},
+		start:    time.Now(),
+		files:    map[string]*fileState{},
+		noColor:  true,
+		supports: true,
+	}
+	const lw = 160
+	lay := computeRowLayout(lw)
+	now := time.Now()
+	down := &fileState{
+		path:          "Mix-256G/DeepSeek-V4.1-Flash-1214-abliterated-Mix-256G-00002-of-00007.gguf",
+		total:         100 << 30,
+		bytes:         1 << 30,
+		status:        "downloading",
+		lastTime:      now,
+		lastBytes:     1 << 30,
+		smoothedSpeed: 32.5 * 1024,
+	}
+	skip := &fileState{path: ".gitattributes", total: 3072, bytes: 3072, status: "skip"}
+	widest := &fileState{path: "max.bin", total: 1023*1024 + 900, bytes: 1023*1024 + 900, status: "skip"}
+	check := &fileState{path: "check.bin", total: 1000, status: "checking"}
+
+	for name, fs := range map[string]*fileState{"downloading": down, "skip": skip, "max": widest, "checking": check} {
+		row := renderFileRow(fs, lay, lr)
+		if got := ansi.StringWidth(row); got != lw {
+			t.Errorf("%s row width = %d, want %d: %q", name, got, lw, row)
+		}
+	}
+	if h := lr.headerRow(lay); ansi.StringWidth(h) != lw {
+		t.Errorf("header width = %d, want %d", ansi.StringWidth(h), lw)
+	}
+
+	// Values must not be clipped at realistic terminal widths.
+	downRow := renderFileRow(down, lay, lr)
+	for _, want := range []string{"1.0 GiB/100.0 GiB", "32.5 KiB/s"} {
+		if !strings.Contains(downRow, want) {
+			t.Errorf("downloading row missing %q: %q", want, downRow)
+		}
+	}
+	if row := renderFileRow(skip, lay, lr); !strings.Contains(row, "3.0 KiB/3.0 KiB 100%") {
+		t.Errorf("skip row progress clipped: %q", row)
+	}
+	if row := renderFileRow(widest, lay, lr); !strings.Contains(row, "1023.9 KiB/1023.9 KiB 100%") {
+		t.Errorf("widest progress text clipped: %q", row)
+	}
+
+	// Long ETAs stay within the fixed ETA column width.
+	if got := fmtDuration(4750 * time.Hour); got != "197d22h" {
+		t.Errorf("fmtDuration(4750h) = %q, want 197d22h", got)
+	}
+	if got := fmtDuration(200000 * time.Hour); got != ">999d" {
+		t.Errorf("fmtDuration(200000h) = %q, want >999d", got)
+	}
+	if got := fmtDuration(99*time.Hour + 59*time.Minute + 59*time.Second); got != "99:59:59" {
+		t.Errorf("fmtDuration(99:59:59) = %q", got)
 	}
 }
 

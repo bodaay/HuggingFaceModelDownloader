@@ -498,8 +498,8 @@ func (lr *LiveRenderer) render() {
 
 	// Table header
 	lines = append(lines, "")
-	cols := []string{"Status", "File", "Progress", "Speed", "ETA"}
-	lines = append(lines, lr.headerRow(cols, lw))
+	lay := computeRowLayout(lw)
+	lines = append(lines, lr.headerRow(lay))
 
 	// Determine rows to show. Six lines are fixed (repo, config, totals,
 	// blank, table header, footer); keep one spare row at the bottom.
@@ -525,7 +525,7 @@ func (lr *LiveRenderer) render() {
 			break
 		}
 		shown++
-		lines = append(lines, renderFileRow(fs, lw, lr))
+		lines = append(lines, renderFileRow(fs, lay, lr))
 	}
 
 	// If space remains, show recently finished or queued small set
@@ -555,7 +555,7 @@ func (lr *LiveRenderer) render() {
 			if shown >= maxRows {
 				break
 			}
-			lines = append(lines, renderFileRow(fs, lw, lr))
+			lines = append(lines, renderFileRow(fs, lay, lr))
 			shown++
 		}
 	}
@@ -638,23 +638,40 @@ func (lr *LiveRenderer) printFinalSummary() {
 		humanBytes(aggBytes), humanBytes(aggTotal), percent(prog), doneCnt, skipCnt, errCnt)
 }
 
-func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
-	// column widths (adaptive)
-	statusW := 9
-	speedW := 10
-	etaW := 9
-	// remaining for filename + progress
-	remain := w - (statusW + speedW + etaW + 8) // gutters
+type rowLayout struct {
+	statusW   int
+	fileW     int
+	progressW int
+	speedW    int
+	etaW      int
+}
+
+// computeRowLayout derives fixed column widths so the header and every file
+// row line up and fit within w columns (including the four 2-space gutters).
+func computeRowLayout(w int) rowLayout {
+	const (
+		statusW = 13 // widest status: "▶ downloading"
+		speedW  = 12 // widest speed: "1023.9 KiB/s"
+		etaW    = 9
+	)
+	remain := w - (statusW + speedW + etaW + 8)
 	if remain < 20 {
 		remain = 20
 	}
-	// split for file/progress
-	fileW := int(float64(remain) * 0.50)
+	fileW := remain / 2
 	if fileW < 18 {
 		fileW = 18
 	}
-	progressW := remain - fileW
+	return rowLayout{
+		statusW:   statusW,
+		fileW:     fileW,
+		progressW: remain - fileW,
+		speedW:    speedW,
+		etaW:      etaW,
+	}
+}
 
+func renderFileRow(fs *fileState, lay rowLayout, lr *LiveRenderer) string {
 	// status
 	var st, col string
 	switch fs.status {
@@ -679,10 +696,24 @@ func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
 			st, col = "↻", "fg=yellow"
 		}
 	}
-	status := pad(colorize(st+" "+label, col, lr), statusW)
+	status := fit(colorize(st+" "+label, col, lr), lay.statusW)
 
 	// filename
-	name := ellipsizeMiddle(fs.path, fileW)
+	name := ellipsizeMiddle(fs.path, lay.fileW)
+
+	// Progress column: fixed-width bar + padded text. The widest progress
+	// text is " 1023.9 KiB/1023.9 KiB 100%" (27 columns).
+	textW := 27
+	if textW > lay.progressW-3 {
+		textW = lay.progressW - 3
+	}
+	if textW < 0 {
+		textW = 0
+	}
+	barW := lay.progressW - textW
+	if barW < 3 {
+		barW = 3
+	}
 
 	// progress
 	var p float64
@@ -705,12 +736,12 @@ func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
 		if p > 1 {
 			p = 1
 		}
-		bar = renderBar(progressW-18, p, lr)
+		bar = renderBar(barW, p, lr)
 		progTxt = fmt.Sprintf(" checking %s", percent(p))
 	case checking:
 		// No byte-level progress (e.g. quick metadata lookup): animate an
 		// indeterminate bar so the row visibly shows activity.
-		bar = renderIndeterminateBar(progressW-18, lr.animFrame)
+		bar = renderIndeterminateBar(barW, lr.animFrame)
 		progTxt = " checking"
 	default:
 		if stagePhase && fs.total > 0 {
@@ -720,7 +751,7 @@ func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
 				p = 1
 			}
 		}
-		bar = renderBar(progressW-18, p, lr) // leave room for numbers
+		bar = renderBar(barW, p, lr)
 		progTxt = fmt.Sprintf(" %s/%s %s", humanBytes(fs.bytes), humanBytes(fs.total), percent(p))
 		if stagePhase {
 			verb := "verifying"
@@ -730,12 +761,7 @@ func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
 			progTxt = fmt.Sprintf(" %s %s", verb, percent(p))
 		}
 	}
-	progress := bar + progTxt
-	if utf8.RuneCountInString(progress) > progressW {
-		// simple cut if needed
-		runes := []rune(progress)
-		progress = string(runes[:progressW])
-	}
+	progress := bar + fit(progTxt, textW)
 
 	// speed (per-file, EMA smoothed)
 	now := time.Now()
@@ -755,27 +781,40 @@ func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
 		fs.lastBytes = fs.bytes
 	}
 	speed := fs.smoothedSpeed
-	speedTxt := pad(humanBytes(int64(speed))+"/s", speedW)
+	speedTxt := fit(humanBytes(int64(speed))+"/s", lay.speedW)
 
 	// eta (use smoothed speed for stable ETA)
 	eta := "—"
 	if stagePhase || checking {
-		speedTxt = pad("—", speedW)
+		speedTxt = fit("—", lay.speedW)
 	} else if speed > 0 && fs.total > 0 && fs.bytes < fs.total {
 		rem := float64(fs.total-fs.bytes) / speed
 		eta = fmtDuration(time.Duration(rem) * time.Second)
 	}
-	etaTxt := pad(eta, etaW)
+	etaTxt := fit(eta, lay.etaW)
 
-	return fmt.Sprintf("%s  %s  %s  %s  %s", status, pad(name, fileW), progress, speedTxt, etaTxt)
+	return fmt.Sprintf("%s  %s  %s  %s  %s", status, name, progress, speedTxt, etaTxt)
 }
 
-func (lr *LiveRenderer) headerRow(cols []string, w int) string {
-	parts := make([]string, len(cols))
-	for i, c := range cols {
-		parts[i] = lr.bold(c)
+func (lr *LiveRenderer) headerRow(lay rowLayout) string {
+	parts := []string{
+		fit(lr.bold("Status"), lay.statusW),
+		fit(lr.bold("File"), lay.fileW),
+		fit(lr.bold("Progress"), lay.progressW),
+		fit(lr.bold("Speed"), lay.speedW),
+		fit(lr.bold("ETA"), lay.etaW),
 	}
-	return ansi.Truncate(strings.Join(parts, "  "), w, "")
+	return strings.Join(parts, "  ")
+}
+
+// fit truncates s to at most w display columns (keeping ANSI sequences
+// intact) and pads it with spaces to exactly w columns.
+func fit(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	s = ansi.Truncate(s, w, "")
+	return pad(s, w)
 }
 
 func ellipsizeMiddle(s string, w int) string {
@@ -860,9 +899,18 @@ func fmtDuration(d time.Duration) string {
 	if d < 0 {
 		d = 0
 	}
-	h := int(d.Hours())
-	m := int(d.Minutes()) % 60
-	s := int(d.Seconds()) % 60
+	total := int64(d.Seconds())
+	h := total / 3600
+	m := (total % 3600) / 60
+	s := total % 60
+	if h >= 100 {
+		// Keep long ETAs within the fixed 9-column ETA field: "197d22h".
+		days := h / 24
+		if days > 999 {
+			return ">999d"
+		}
+		return fmt.Sprintf("%dd%02dh", days, h%24)
+	}
 	if h > 0 {
 		return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
 	}
