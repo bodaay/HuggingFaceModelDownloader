@@ -459,3 +459,59 @@ func TestDownload_EmitsPerFileErrorEvent(t *testing.T) {
 		t.Errorf("error event Message = %q, want HTTP 500 details", ev.Message)
 	}
 }
+
+// In flat/legacy mode, hashing an existing local file during the skip check
+// reports check progress before deciding to skip.
+func TestDownload_EmitsFileCheckProgressDuringLocalSkip(t *testing.T) {
+	data := testPayload(4096)
+	hub := &fakeHub{
+		commit:        "0123456789abcdef0123456789abcdef01234567",
+		files:         map[string][]byte{"model.gguf": data},
+		treeAcceptSHA: true,
+		fileAcceptSHA: true,
+	}
+	srv := httptest.NewServer(hub)
+	t.Cleanup(srv.Close)
+
+	cfg := Settings{Endpoint: srv.URL, OutputDir: t.TempDir(), Retries: 0}
+	if err := Download(context.Background(), Job{Repo: "o/r"}, cfg, nil); err != nil {
+		t.Fatalf("first Download: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []ProgressEvent
+	progress := func(ev ProgressEvent) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+	if err := Download(context.Background(), Job{Repo: "o/r"}, cfg, progress); err != nil {
+		t.Fatalf("second Download: %v", err)
+	}
+
+	progressIdx, skipIdx := -1, -1
+	for i, ev := range events {
+		if ev.Path != "model.gguf" {
+			continue
+		}
+		switch ev.Event {
+		case "file_check":
+			if ev.Downloaded == int64(len(data)) {
+				progressIdx = i
+			}
+		case "file_done":
+			if strings.Contains(ev.Message, "skip") {
+				skipIdx = i
+			}
+		}
+	}
+	if progressIdx < 0 {
+		t.Fatalf("no file_check progress event with %d hashed bytes; events: %+v", len(data), events)
+	}
+	if skipIdx < 0 {
+		t.Fatalf("no skip file_done event; events: %+v", events)
+	}
+	if progressIdx > skipIdx {
+		t.Errorf("file_check progress (%d) after skip file_done (%d)", progressIdx, skipIdx)
+	}
+}

@@ -286,7 +286,14 @@ LOOP:
 				base := destinationBase(job, cfg)
 				dst = filepath.Join(base, finalRel)
 				skipCheck = func() (bool, string, error) {
-					return shouldSkipLocal(it, dst)
+					return shouldSkipLocalCtx(fileCtx, it, dst, func(done int64) {
+						emit(ProgressEvent{
+							Event:      "file_check",
+							Path:       finalRel,
+							Total:      it.Size,
+							Downloaded: done,
+						})
+					})
 				}
 			}
 

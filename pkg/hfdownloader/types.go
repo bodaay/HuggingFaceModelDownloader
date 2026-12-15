@@ -280,7 +280,10 @@ type ProgressEvent struct {
 	// Total is the total expected size in bytes.
 	Total int64 `json:"total,omitempty"`
 
-	// Downloaded is the cumulative bytes downloaded so far.
+	// Downloaded is the cumulative bytes processed so far in the current
+	// phase: downloaded bytes for "file_progress", assembled/hashed bytes for
+	// "file_assemble"/"file_verify", and bytes hashed for local skip check
+	// progress events ("file_check").
 	Downloaded int64 `json:"downloaded,omitempty"`
 
 	// Attempt is the retry attempt number (1-based).

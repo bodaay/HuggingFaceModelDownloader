@@ -208,6 +208,58 @@ func TestLiveRendererCheckingStatus(t *testing.T) {
 	}
 }
 
+func TestLiveRendererCheckingProgress(t *testing.T) {
+	// Indeterminate bar moves between frames and keeps the requested width.
+	bar0 := renderIndeterminateBar(20, 0)
+	bar1 := renderIndeterminateBar(20, 1)
+	if bar0 == bar1 {
+		t.Fatal("indeterminate bar did not move between frames")
+	}
+	for _, b := range []string{bar0, bar1} {
+		if n := len([]rune(b)); n != 20 {
+			t.Errorf("indeterminate bar width = %d runes, want 20", n)
+		}
+		if !strings.Contains(b, "█") || !strings.Contains(b, "░") {
+			t.Errorf("indeterminate bar missing fill/track chars: %q", b)
+		}
+	}
+
+	lr := &LiveRenderer{
+		job:      hfdownloader.Job{Repo: "owner/repo"},
+		cfg:      hfdownloader.Settings{Concurrency: 8, MaxActiveDownloads: 3},
+		start:    time.Now(),
+		files:    map[string]*fileState{},
+		noColor:  true,
+		supports: true,
+	}
+	lr.apply(hfdownloader.ProgressEvent{Event: "plan_item", Path: "a.bin", Total: 100})
+	lr.apply(hfdownloader.ProgressEvent{Event: "file_check", Path: "a.bin", Total: 100})
+
+	out1 := captureStdout(t, func() { lr.render() })
+	out2 := captureStdout(t, func() { lr.render() })
+	if !strings.Contains(out1, "checking") || !strings.Contains(out2, "checking") {
+		t.Fatalf("checking row missing:\n%q\n%q", out1, out2)
+	}
+	if out2 == "" || out1 == out2 {
+		t.Errorf("checking row should animate between frames")
+	}
+	if start := strings.Index(out1, "\x1b[6;1H"); start >= 0 {
+		rest := out1[start:]
+		if end := strings.Index(rest, "\x1b[K"); end > 0 {
+			if row := rest[:end]; strings.Contains(row, "%") {
+				t.Errorf("indeterminate checking row should not show a percentage: %q", row)
+			}
+		}
+	}
+
+	// When the check reports hashed bytes, show real percentage progress.
+	lr.apply(hfdownloader.ProgressEvent{Event: "file_check", Path: "a.bin", Total: 100, Downloaded: 40})
+	out3 := captureStdout(t, func() { lr.render() })
+	if !strings.Contains(out3, "checking") || !strings.Contains(out3, "40%") {
+		t.Errorf("real check progress missing:\n%q", out3)
+	}
+}
+
 func TestLiveRendererErrorMarksFailedFile(t *testing.T) {
 	lr := &LiveRenderer{
 		job:      hfdownloader.Job{Repo: "owner/repo"},

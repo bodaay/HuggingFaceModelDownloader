@@ -44,6 +44,9 @@ type LiveRenderer struct {
 	lastLines []string
 	lastWidth int
 
+	// frame counter driving indeterminate progress animations
+	animFrame int
+
 	// final results shown after leaving the alternate screen
 	doneMsg  string
 	warnings []string
@@ -228,10 +231,14 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		lr.totalBytes += ev.Total
 	case "file_check":
 		// Local skip check in progress; the file is either skipped or moves
-		// on to file_start once the check returns.
+		// on to file_start once the check returns. Downloaded carries bytes
+		// hashed so far when the check is computing a local file hash.
 		fs := lr.ensure(ev.Path)
 		if ev.Total > 0 {
 			fs.total = ev.Total
+		}
+		if ev.Downloaded > 0 {
+			fs.stageBytes = ev.Downloaded
 		}
 		fs.status = "checking"
 		if fs.started.IsZero() {
@@ -241,6 +248,8 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		fs := lr.ensure(ev.Path)
 		fs.total = ev.Total
 		fs.status = "downloading"
+		fs.stage = ""
+		fs.stageBytes = 0
 		if fs.started.IsZero() {
 			fs.started = time.Now()
 		}
@@ -374,6 +383,9 @@ func (lr *LiveRenderer) ensure(path string) *fileState {
 func (lr *LiveRenderer) render() {
 	lr.mu.Lock()
 	defer lr.mu.Unlock()
+
+	// Advance the animation clock used by indeterminate progress bars.
+	lr.animFrame++
 
 	// compute size
 	w, h := termSize()
@@ -683,22 +695,40 @@ func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
 			p = 1
 		}
 	}
+	checking := fs.status == "checking"
 	stagePhase := fs.status == "downloading" && (fs.stage == "merge" || fs.stage == "verify")
-	if stagePhase && fs.total > 0 {
-		// Show the merge/verify pass's own progress instead of a full bar.
+	var bar, progTxt string
+	switch {
+	case checking && fs.stageBytes > 0 && fs.total > 0:
+		// Local file hashing during the skip check: show real check progress.
 		p = float64(fs.stageBytes) / float64(fs.total)
 		if p > 1 {
 			p = 1
 		}
-	}
-	bar := renderBar(progressW-18, p, lr) // leave room for numbers
-	progTxt := fmt.Sprintf(" %s/%s %s", humanBytes(fs.bytes), humanBytes(fs.total), percent(p))
-	if stagePhase {
-		verb := "verifying"
-		if fs.stage == "merge" {
-			verb = "merging"
+		bar = renderBar(progressW-18, p, lr)
+		progTxt = fmt.Sprintf(" checking %s", percent(p))
+	case checking:
+		// No byte-level progress (e.g. quick metadata lookup): animate an
+		// indeterminate bar so the row visibly shows activity.
+		bar = renderIndeterminateBar(progressW-18, lr.animFrame)
+		progTxt = " checking"
+	default:
+		if stagePhase && fs.total > 0 {
+			// Show the merge/verify pass's own progress instead of a full bar.
+			p = float64(fs.stageBytes) / float64(fs.total)
+			if p > 1 {
+				p = 1
+			}
 		}
-		progTxt = fmt.Sprintf(" %s %s", verb, percent(p))
+		bar = renderBar(progressW-18, p, lr) // leave room for numbers
+		progTxt = fmt.Sprintf(" %s/%s %s", humanBytes(fs.bytes), humanBytes(fs.total), percent(p))
+		if stagePhase {
+			verb := "verifying"
+			if fs.stage == "merge" {
+				verb = "merging"
+			}
+			progTxt = fmt.Sprintf(" %s %s", verb, percent(p))
+		}
 	}
 	progress := bar + progTxt
 	if utf8.RuneCountInString(progress) > progressW {
@@ -729,7 +759,7 @@ func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
 
 	// eta (use smoothed speed for stable ETA)
 	eta := "—"
-	if stagePhase {
+	if stagePhase || checking {
 		speedTxt = pad("—", speedW)
 	} else if speed > 0 && fs.total > 0 && fs.bytes < fs.total {
 		rem := float64(fs.total-fs.bytes) / speed
@@ -779,6 +809,34 @@ func renderBar(width int, p float64, lr *LiveRenderer) string {
 	}
 	bar := strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
 	return bar
+}
+
+// renderIndeterminateBar returns a fixed-width bar with a block sliding across
+// the track. Used for phases without byte-level progress (e.g. a skip check
+// that only performs metadata lookups).
+func renderIndeterminateBar(width, frame int) string {
+	if width < 3 {
+		width = 3
+	}
+	seg := width / 4
+	if seg < 1 {
+		seg = 1
+	}
+	cycle := width + seg
+	offset := frame % cycle
+	if offset < 0 {
+		offset = -offset
+	}
+	var b strings.Builder
+	b.Grow(width * 3)
+	for i := 0; i < width; i++ {
+		if (i-offset+cycle)%cycle < seg {
+			b.WriteString("█")
+		} else {
+			b.WriteString("░")
+		}
+	}
+	return b.String()
 }
 
 func percent(p float64) string {
