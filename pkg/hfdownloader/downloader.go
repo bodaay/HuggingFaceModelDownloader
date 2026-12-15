@@ -242,6 +242,17 @@ LOOP:
 				finalRel = filepath.ToSlash(filepath.Join(it.Subdir, it.RelativePath))
 			}
 
+			// Report a per-file failure to progress listeners (with the path
+			// so UIs can mark the row as failed immediately) and to the error
+			// collector that Download returns once all workers finish.
+			fail := func(err error) {
+				emit(ProgressEvent{Level: "error", Event: "error", Path: finalRel, Message: err.Error()})
+				select {
+				case errCh <- err:
+				default:
+				}
+			}
+
 			var dst string
 			var skipCheck func() (bool, string, error)
 
@@ -280,10 +291,7 @@ LOOP:
 			}
 
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				select {
-				case errCh <- err:
-				default:
-				}
+				fail(err)
 				return
 			}
 
@@ -294,10 +302,7 @@ LOOP:
 			// Check if we can skip
 			alreadyOK, reason, err := skipCheck()
 			if err != nil {
-				select {
-				case errCh <- err:
-				default:
-				}
+				fail(err)
 				return
 			}
 			if alreadyOK {
@@ -328,10 +333,7 @@ LOOP:
 				dlErr = downloadSingle(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst, emit)
 			}
 			if dlErr != nil {
-				select {
-				case errCh <- &DownloadError{Path: finalRel, Err: dlErr}:
-				default:
-				}
+				fail(&DownloadError{Path: finalRel, Err: dlErr})
 				return
 			}
 
@@ -354,10 +356,7 @@ LOOP:
 				if errors.As(verr, &ve) {
 					_ = os.Remove(dst)
 				}
-				select {
-				case errCh <- verr:
-				default:
-				}
+				fail(verr)
 				return
 			}
 
@@ -367,10 +366,7 @@ LOOP:
 				sha := it.SHA256
 				result, err := repoDir.StoreDownloadedFile(dst, it.RelativePath, plan.Commit, sha, filterSubdir, cfg.NoFriendlyView)
 				if err != nil {
-					select {
-					case errCh <- fmt.Errorf("store file %s: %w", finalRel, err):
-					default:
-					}
+					fail(fmt.Errorf("store file %s: %w", finalRel, err))
 					return
 				}
 				finalSHA256 = result.SHA256 // Use computed SHA256 from store result
@@ -405,9 +401,7 @@ LOOP:
 		}
 	}
 	if len(errs) > 0 {
-		joined := errors.Join(errs...)
-		emit(ProgressEvent{Level: "error", Event: "error", Message: joined.Error()})
-		return joined
+		return errors.Join(errs...)
 	}
 
 	if ctx.Err() != nil {

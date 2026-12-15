@@ -208,6 +208,49 @@ func TestLiveRendererCheckingStatus(t *testing.T) {
 	}
 }
 
+func TestLiveRendererErrorMarksFailedFile(t *testing.T) {
+	lr := &LiveRenderer{
+		job:      hfdownloader.Job{Repo: "owner/repo"},
+		cfg:      hfdownloader.Settings{Concurrency: 8, MaxActiveDownloads: 3},
+		start:    time.Now(),
+		files:    map[string]*fileState{},
+		noColor:  true,
+		supports: true,
+	}
+	lr.apply(hfdownloader.ProgressEvent{Event: "plan_item", Path: "a.bin", Total: 100})
+	lr.apply(hfdownloader.ProgressEvent{Event: "file_start", Path: "a.bin", Total: 100})
+	lr.apply(hfdownloader.ProgressEvent{Event: "retry", Path: "a.bin", Attempt: 1, Message: "timeout"})
+	lr.apply(hfdownloader.ProgressEvent{Event: "error", Path: "a.bin", Message: "download a.bin: timeout"})
+
+	fs := lr.files["a.bin"]
+	if fs.status != "error" {
+		t.Fatalf("status = %q, want error", fs.status)
+	}
+	if fs.finished.IsZero() {
+		t.Error("error should stamp finished")
+	}
+	if _, ok := lr.files[""]; ok {
+		t.Error("per-file error created a blank-path entry")
+	}
+
+	// Process-level errors without a path must not create a blank row either.
+	lr.apply(hfdownloader.ProgressEvent{Event: "error", Message: "process failure"})
+	if _, ok := lr.files[""]; ok {
+		t.Error("pathless error created a blank-path entry")
+	}
+	if lr.files["a.bin"].status != "error" {
+		t.Error("pathless error changed an unrelated file row")
+	}
+
+	out := captureStdout(t, func() { lr.render() })
+	if !strings.Contains(out, "error") || !strings.Contains(out, "a.bin") {
+		t.Errorf("failed file row missing:\n%q", out)
+	}
+	if strings.Contains(out, "retry") {
+		t.Errorf("failed row still shows retry:\n%q", out)
+	}
+}
+
 func TestLiveRendererCloseRestoresScreenAndPrintsSummary(t *testing.T) {
 	loopDone := make(chan struct{})
 	close(loopDone) // no loop goroutine in unit tests
@@ -257,9 +300,10 @@ func TestLiveRendererCloseInterruptedSummary(t *testing.T) {
 	}
 	lr.files["a.bin"] = &fileState{path: "a.bin", total: 10, bytes: 5, status: "downloading"}
 	lr.files["b.bin"] = &fileState{path: "b.bin", total: 10, status: "error"}
+	lr.files["c.bin"] = &fileState{path: "c.bin", total: 10, status: "error"}
 
 	out := captureStdout(t, func() { lr.Close() })
-	if !strings.Contains(out, "stopped:") || !strings.Contains(out, "1 failed") {
-		t.Errorf("interrupted summary missing: %q", out)
+	if !strings.Contains(out, "stopped:") || !strings.Contains(out, "2 failed") {
+		t.Errorf("interrupted summary missing accurate failure count: %q", out)
 	}
 }

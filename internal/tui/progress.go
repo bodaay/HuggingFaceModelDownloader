@@ -294,12 +294,16 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		fs := lr.ensure(ev.Path)
 		fs.stage = "retry"
 	case "error":
+		if ev.Path == "" {
+			// Process-level error without a file context: keep it out of the
+			// file table so it doesn't create a blank row; the CLI prints the
+			// returned error after the renderer closes.
+			break
+		}
 		fs := lr.ensure(ev.Path)
 		fs.status = "error"
 		fs.err = ev.Message
-		if fs.finished.IsZero() {
-			fs.finished = time.Now()
-		}
+		fs.finished = time.Now()
 	case "warning":
 		lr.warnings = append(lr.warnings, ev.Message)
 	case "done":
@@ -344,7 +348,11 @@ func (lr *LiveRenderer) logPlain(ev hfdownloader.ProgressEvent) {
 	case "retry":
 		fmt.Printf("retry %s (attempt %d): %s\n", ev.Path, ev.Attempt, ev.Message)
 	case "error":
-		fmt.Fprintf(os.Stderr, "error: %s\n", ev.Message)
+		if ev.Path != "" && !strings.Contains(ev.Message, ev.Path) {
+			fmt.Fprintf(os.Stderr, "error: %s: %s\n", ev.Path, ev.Message)
+		} else {
+			fmt.Fprintf(os.Stderr, "error: %s\n", ev.Message)
+		}
 	case "warning":
 		fmt.Fprintf(os.Stderr, "warning: %s\n", ev.Message)
 	case "done":

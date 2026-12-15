@@ -251,7 +251,7 @@ type Settings struct {
 //   - "file_progress": Periodic progress update during download
 //   - "file_done": File download complete (check Message for "skip" info)
 //   - "retry": A retry attempt is being made
-//   - "error": An error occurred
+//   - "error": An error occurred (Path is set for per-file failures)
 //   - "done": All downloads complete
 type ProgressEvent struct {
 	// Time is when the event occurred (UTC).

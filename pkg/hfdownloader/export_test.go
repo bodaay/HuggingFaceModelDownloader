@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -408,5 +409,53 @@ func TestDownload_EmitsFileCheckBeforeSkip(t *testing.T) {
 		t.Errorf("skipped file unexpectedly emitted file_start")
 	case checkIdx > skipIdx:
 		t.Errorf("file_check (%d) emitted after skip file_done (%d)", checkIdx, skipIdx)
+	}
+}
+
+// A file that fails must emit an error event carrying its path so UIs can
+// mark that row as failed immediately.
+func TestDownload_EmitsPerFileErrorEvent(t *testing.T) {
+	hub := &fakeHub{
+		commit:        "0123456789abcdef0123456789abcdef01234567",
+		files:         map[string][]byte{"bad.bin": testPayload(2048)},
+		treeAcceptSHA: true,
+		fileAcceptSHA: true,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/o/r/resolve/") {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		hub.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	var mu sync.Mutex
+	var events []ProgressEvent
+	progress := func(ev ProgressEvent) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+	cfg := Settings{Endpoint: srv.URL, CacheDir: t.TempDir(), Retries: 0}
+	if err := Download(context.Background(), Job{Repo: "o/r"}, cfg, progress); err == nil {
+		t.Fatal("Download succeeded, want failure")
+	}
+
+	var errorEvents []ProgressEvent
+	for _, ev := range events {
+		if ev.Event == "error" {
+			errorEvents = append(errorEvents, ev)
+		}
+	}
+	if len(errorEvents) != 1 {
+		t.Fatalf("error events = %d, want 1: %+v", len(errorEvents), errorEvents)
+	}
+	ev := errorEvents[0]
+	if ev.Path != "bad.bin" {
+		t.Errorf("error event Path = %q, want bad.bin", ev.Path)
+	}
+	if !strings.Contains(ev.Message, "500") {
+		t.Errorf("error event Message = %q, want HTTP 500 details", ev.Message)
 	}
 }
