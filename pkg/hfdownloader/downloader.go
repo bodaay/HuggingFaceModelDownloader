@@ -229,10 +229,14 @@ LOOP:
 			// blob complete and only link it (unsloth repos, for example,
 			// ship byte-identical quants under different names).
 			if useHFCache && it.SHA256 != "" {
-				l, _ := blobLocks.LoadOrStore(it.SHA256, &sync.Mutex{})
-				mu := l.(*sync.Mutex)
-				mu.Lock()
-				defer mu.Unlock()
+				l, _ := blobLocks.LoadOrStore(it.SHA256, make(chan struct{}, 1))
+				lock := l.(chan struct{})
+				select {
+				case lock <- struct{}{}:
+					defer func() { <-lock }()
+				case <-ctx.Done():
+					return
+				}
 			}
 
 			finalRel := it.RelativePath
@@ -259,17 +263,25 @@ LOOP:
 			if useHFCache {
 				// HF Cache mode: check blob existence
 				skipCheck = func() (bool, string, error) {
+					if fileCtx.Err() != nil {
+						return false, "", fileCtx.Err()
+					}
 					if it.SHA256 != "" {
 						status, _, err := repoDir.CheckBlob(it.SHA256)
 						if err != nil {
 							return false, "", err
 						}
 						if status == BlobComplete {
-							// Blob exists, but ensure symlinks are in place
-							if err := repoDir.createSnapshotSymlink(plan.Commit, it.RelativePath, it.SHA256); err == nil {
+							// Blob exists, but ensure symlinks are in place.
+							// In copy-only link mode this copies the blob, so
+							// pass the file context for prompt cancellation.
+							if err := repoDir.createSnapshotSymlinkCtx(fileCtx, plan.Commit, it.RelativePath, it.SHA256); err == nil {
 								if !cfg.NoFriendlyView {
 									repoDir.CreateFriendlySymlink(plan.Commit, it.RelativePath, filterSubdir)
 								}
+							}
+							if fileCtx.Err() != nil {
+								return false, "", fileCtx.Err()
 							}
 							return true, "blob exists", nil
 						}

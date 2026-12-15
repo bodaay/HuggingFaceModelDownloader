@@ -515,3 +515,20 @@ func TestDownload_EmitsFileCheckProgressDuringLocalSkip(t *testing.T) {
 		t.Errorf("file_check progress (%d) after skip file_done (%d)", progressIdx, skipIdx)
 	}
 }
+
+func TestCopyFileStreamCtxCanceled(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "src.bin")
+	if err := os.WriteFile(src, testPayload(1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "dst.bin")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := CopyFileStreamCtx(ctx, src, dst)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("CopyFileStreamCtx err = %v, want context.Canceled", err)
+	}
+	if _, statErr := os.Stat(dst); !os.IsNotExist(statErr) {
+		t.Error("destination should not exist after a canceled copy")
+	}
+}

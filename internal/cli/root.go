@@ -212,14 +212,34 @@ func signalContext(parent context.Context) (context.Context, context.CancelFunc)
 	ctx, cancel := context.WithCancel(parent)
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	stop := make(chan struct{})
 	go func() {
+		defer signal.Stop(ch)
 		select {
 		case <-ch:
+			// First signal: cancel the context so downloads stop gracefully.
 			cancel()
-		case <-ctx.Done():
+			// Second signal: force exit even if something is stuck in an
+			// uninterruptible operation (e.g. a large local file copy).
+			// Restore the terminal first so the user doesn't stay in the
+			// alternate screen with a hidden cursor.
+			select {
+			case <-ch:
+				fmt.Fprint(os.Stdout, "\x1b[?25h\x1b[?1049l")
+				fmt.Fprintln(os.Stderr, "\nforced exit")
+				os.Exit(130)
+			case <-stop:
+			}
+		case <-stop:
 		}
 	}()
-	return ctx, cancel
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			close(stop)
+			cancel()
+		})
+	}
 }
 
 func finalize(cmd *cobra.Command, ro *RootOpts, args []string, job *hfdownloader.Job, cfg *hfdownloader.Settings, legacy bool, legacyOutput, localDir string, proxyURL, proxyUser, proxyPass string, noEnvProxy bool) (hfdownloader.Job, hfdownloader.Settings, error) {

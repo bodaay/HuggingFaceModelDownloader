@@ -4,6 +4,7 @@
 package hfdownloader
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -62,6 +63,11 @@ var (
 // filesystem area for remembering failed link kinds. It returns the link
 // kind actually used. Any existing file or link at dst is replaced.
 func placeLink(src, dst, symlinkTarget, root string, mode LinkMode) (LinkMode, error) {
+	return placeLinkCtx(context.Background(), src, dst, symlinkTarget, root, mode)
+}
+
+// placeLinkCtx is placeLink with a context so copy fallbacks can be canceled.
+func placeLinkCtx(ctx context.Context, src, dst, symlinkTarget, root string, mode LinkMode) (LinkMode, error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return "", fmt.Errorf("create parent directory: %w", err)
 	}
@@ -82,7 +88,7 @@ func placeLink(src, dst, symlinkTarget, root string, mode LinkMode) (LinkMode, e
 			}
 			return hardlinkFn(real, dst)
 		default:
-			return CopyFileStream(src, dst)
+			return CopyFileStreamCtx(ctx, src, dst)
 		}
 	}
 

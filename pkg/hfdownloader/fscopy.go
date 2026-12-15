@@ -4,7 +4,7 @@
 package hfdownloader
 
 import (
-	"io"
+	"context"
 	"os"
 	"path/filepath"
 )
@@ -17,6 +17,12 @@ import (
 // temp file in the destination directory and renamed into place, so an
 // interrupted copy never leaves a half-written blob at the final path.
 func CopyFileStream(src, dst string) error {
+	return CopyFileStreamCtx(context.Background(), src, dst)
+}
+
+// CopyFileStreamCtx is CopyFileStream with cancellation: the copy stops
+// promptly when ctx is canceled and the temp file is removed.
+func CopyFileStreamCtx(ctx context.Context, src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -43,7 +49,7 @@ func CopyFileStream(src, dst string) error {
 		os.Remove(tmpName)
 	}()
 
-	if _, err := io.Copy(tmp, in); err != nil {
+	if _, err := copyCtx(ctx, tmp, in, nil); err != nil {
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
