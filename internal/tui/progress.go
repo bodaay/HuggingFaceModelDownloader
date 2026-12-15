@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/term"
 
 	"github.com/bodaay/HuggingFaceModelDownloader/pkg/hfdownloader"
@@ -26,14 +27,29 @@ type LiveRenderer struct {
 	job hfdownloader.Job
 	cfg hfdownloader.Settings
 
-	mu       sync.Mutex
-	start    time.Time
-	events   chan hfdownloader.ProgressEvent
-	done     chan struct{}
-	stopped  bool
-	hideCur  bool
-	supports bool // ANSI + interactive
-	noColor  bool
+	mu        sync.Mutex
+	start     time.Time
+	events    chan hfdownloader.ProgressEvent
+	done      chan struct{}
+	loopDone  chan struct{}
+	stopped   bool
+	hideCur   bool
+	altScreen bool // using the alternate screen buffer (full-window view)
+	supports  bool // ANSI + interactive
+	noColor   bool
+
+	restoreConsole func() // restores the Windows console mode, if changed
+
+	// previous frame, used to repaint only changed rows
+	lastLines []string
+	lastWidth int
+
+	// final results shown after leaving the alternate screen
+	doneMsg  string
+	warnings []string
+
+	// phases already logged in plain (non-interactive) mode
+	plainSeen map[string]struct{}
 
 	// aggregate
 	totalFiles int
@@ -83,20 +99,31 @@ func smoothSpeed(current, previous float64) float64 {
 // NewLiveRenderer creates a new live TUI renderer.
 func NewLiveRenderer(job hfdownloader.Job, cfg hfdownloader.Settings) *LiveRenderer {
 	lr := &LiveRenderer{
-		job:     job,
-		cfg:     cfg,
-		start:   time.Now(),
-		events:  make(chan hfdownloader.ProgressEvent, 2048),
-		done:    make(chan struct{}),
-		files:   map[string]*fileState{},
-		noColor: os.Getenv("NO_COLOR") != "",
+		job:      job,
+		cfg:      cfg,
+		start:    time.Now(),
+		events:   make(chan hfdownloader.ProgressEvent, 2048),
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
+		files:    map[string]*fileState{},
+		noColor:  os.Getenv("NO_COLOR") != "",
 	}
-	// Detect interactive + ANSI support
-	lr.supports = isInteractive() && ansiOkay()
-	if lr.supports && !lr.noColor {
-		// Hide cursor
-		fmt.Fprint(os.Stdout, "\x1b[?25l")
+	// Detect interactive + ANSI support. On Windows this also switches the
+	// console into VT mode so the escape sequences issued below are
+	// interpreted instead of being echoed as literal text.
+	if isInteractive() && ansiOkay() {
+		if restore, ok := enableVirtualTerminal(); ok {
+			lr.supports = true
+			lr.restoreConsole = restore
+		}
+	}
+	if lr.supports {
+		// Take over the whole terminal with the alternate screen buffer so the
+		// progress table updates in place, stays put at the top of the window,
+		// and leaves the user's scrollback untouched on exit.
+		lr.altScreen = true
 		lr.hideCur = true
+		fmt.Fprint(os.Stdout, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
 	}
 	go lr.loop()
 	return lr
@@ -112,13 +139,21 @@ func (lr *LiveRenderer) Close() {
 	lr.stopped = true
 	close(lr.done)
 	lr.mu.Unlock()
-	// Wait a tick
-	time.Sleep(60 * time.Millisecond)
-	if lr.hideCur {
-		fmt.Fprint(os.Stdout, "\x1b[?25h") // show cursor
+
+	// Wait for the render loop to exit so no frame races with the restore.
+	<-lr.loopDone
+
+	if lr.altScreen {
+		// Leave the alternate screen and show the cursor again; the normal
+		// screen content (scrollback) is untouched.
+		fmt.Fprint(os.Stdout, "\x1b[?25h\x1b[?1049l")
+		lr.printFinalSummary()
+	} else if lr.hideCur {
+		fmt.Fprint(os.Stdout, "\x1b[?25h")
 	}
-	// Final newline to separate from prompt
-	fmt.Fprintln(os.Stdout)
+	if lr.restoreConsole != nil {
+		lr.restoreConsole()
+	}
 }
 
 // Handler returns a ProgressFunc that feeds events to the renderer.
@@ -149,12 +184,28 @@ func (lr *LiveRenderer) loop() {
 	for {
 		select {
 		case <-lr.done:
-			lr.render(true)
+			lr.drainEvents()
+			close(lr.loopDone)
 			return
 		case ev := <-lr.events:
 			lr.apply(ev)
 		case <-ticker.C:
-			lr.render(false)
+			if lr.supports {
+				lr.render()
+			}
+		}
+	}
+}
+
+// drainEvents applies every event still queued so the final summary reflects
+// the last progress updates emitted before the downloader returned.
+func (lr *LiveRenderer) drainEvents() {
+	for {
+		select {
+		case ev := <-lr.events:
+			lr.apply(ev)
+		default:
+			return
 		}
 	}
 }
@@ -162,6 +213,10 @@ func (lr *LiveRenderer) loop() {
 func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 	lr.mu.Lock()
 	defer lr.mu.Unlock()
+
+	if !lr.supports {
+		lr.logPlain(ev)
+	}
 
 	switch ev.Event {
 	case "plan_item":
@@ -222,8 +277,57 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		fs := lr.ensure(ev.Path)
 		fs.status = "error"
 		fs.err = ev.Message
+	case "warning":
+		lr.warnings = append(lr.warnings, ev.Message)
 	case "done":
-		// mark all as done if any left
+		lr.doneMsg = ev.Message
+	}
+}
+
+// logPlain emits line-oriented progress for non-interactive output (pipes,
+// redirected files, terminals without ANSI support). Only state transitions
+// are printed, so the output never scrolls like a periodic full redraw would.
+func (lr *LiveRenderer) logPlain(ev hfdownloader.ProgressEvent) {
+	switch ev.Event {
+	case "scan_start":
+		rev := lr.job.Revision
+		if rev == "" {
+			rev = "main"
+		}
+		fmt.Printf("Scanning %s@%s ...\n", lr.job.Repo, rev)
+	case "file_start":
+		fmt.Printf("downloading: %s (%d bytes)\n", ev.Path, ev.Total)
+	case "file_assemble", "file_verify":
+		// Both are emitted repeatedly while parts are processed; announce
+		// each phase once per file.
+		if lr.plainSeen == nil {
+			lr.plainSeen = map[string]struct{}{}
+		}
+		key := ev.Event + "\x00" + ev.Path
+		if _, seen := lr.plainSeen[key]; !seen {
+			lr.plainSeen[key] = struct{}{}
+			verb := "assembling"
+			if ev.Event == "file_verify" {
+				verb = "verifying"
+			}
+			fmt.Printf("%s: %s\n", verb, ev.Path)
+		}
+	case "file_done":
+		if strings.HasPrefix(strings.ToLower(ev.Message), "skip") {
+			fmt.Printf("skip: %s %s\n", ev.Path, ev.Message)
+		} else {
+			fmt.Printf("done: %s\n", ev.Path)
+		}
+	case "retry":
+		fmt.Printf("retry %s (attempt %d): %s\n", ev.Path, ev.Attempt, ev.Message)
+	case "error":
+		fmt.Fprintf(os.Stderr, "error: %s\n", ev.Message)
+	case "warning":
+		fmt.Fprintf(os.Stderr, "warning: %s\n", ev.Message)
+	case "done":
+		if ev.Message != "" {
+			fmt.Println(ev.Message)
+		}
 	}
 }
 
@@ -236,19 +340,21 @@ func (lr *LiveRenderer) ensure(path string) *fileState {
 	return fs
 }
 
-func (lr *LiveRenderer) render(final bool) {
+func (lr *LiveRenderer) render() {
 	lr.mu.Lock()
 	defer lr.mu.Unlock()
 
 	// compute size
 	w, h := termSize()
-	minW := 70
-	if w < minW {
-		w = minW
+	if w < 2 {
+		w = 2
 	}
-	if h < 12 {
-		h = 12
+	if h < 8 {
+		h = 8
 	}
+	// Keep the last column unused so a full-width row never triggers an
+	// automatic line wrap, which would break the cursor-addressed layout.
+	lw := w - 1
 
 	// aggregate totals - compute from individual file states (more accurate)
 	var aggBytes int64
@@ -313,11 +419,8 @@ func (lr *LiveRenderer) render(final bool) {
 		etaStr = "—"
 	}
 
-	// Clear + render (ANSI) or plain
-	if lr.supports {
-		// Clear screen and go home
-		fmt.Fprint(os.Stdout, "\x1b[H\x1b[2J")
-	}
+	// Compose the frame in memory, then flush only changed rows.
+	lines := make([]string, 0, h)
 
 	// Header
 	rev := lr.job.Revision
@@ -325,10 +428,10 @@ func (lr *LiveRenderer) render(final bool) {
 		rev = "main"
 	}
 	jobline := fmt.Sprintf("Repo: %s   Rev: %s   Dataset: %v", lr.job.Repo, rev, lr.job.IsDataset)
-	fmt.Fprintln(os.Stdout, colorize(bold(jobline), "fg=cyan", lr))
+	lines = append(lines, colorize(lr.bold(jobline), "fg=cyan", lr))
 	cfgline := fmt.Sprintf("Out: %s   Conns: %d   MaxActive: %d   Verify: %s   Retries: %d   Threshold: %s",
 		lr.cfg.OutputDir, lr.cfg.Concurrency, lr.cfg.MaxActiveDownloads, lr.cfg.Verify, lr.cfg.Retries, lr.cfg.MultipartThreshold)
-	fmt.Fprintln(os.Stdout, dim(cfgline))
+	lines = append(lines, lr.dim(cfgline))
 
 	// Totals line with bar
 	prog := float64(0)
@@ -341,24 +444,25 @@ func (lr *LiveRenderer) render(final bool) {
 			prog = 1
 		}
 	}
-	bar := renderBar(int(float64(w)*0.4), prog, lr) // 40% of width
+	bar := renderBar(int(float64(lw)*0.4), prog, lr) // 40% of width
 	speedStr := humanBytes(int64(speed)) + "/s"
-	fmt.Fprintf(os.Stdout, "%s  %s  %s/%s  %s  ETA %s\n",
+	lines = append(lines, fmt.Sprintf("%s  %s  %s/%s  %s  ETA %s",
 		colorize(bar, "fg=green", lr),
 		percent(prog),
 		humanBytes(aggBytes), humanBytes(lr.totalBytes),
 		speedStr, etaStr,
-	)
+	))
 
 	// Table header
-	fmt.Fprintln(os.Stdout)
+	lines = append(lines, "")
 	cols := []string{"Status", "File", "Progress", "Speed", "ETA"}
-	fmt.Fprintln(os.Stdout, headerRow(cols, w))
+	lines = append(lines, lr.headerRow(cols, lw))
 
-	// Determine rows to show
-	maxRows := h - 8 // header+totals+footer allowance
-	if maxRows < 3 {
-		maxRows = 3
+	// Determine rows to show. Six lines are fixed (repo, config, totals,
+	// blank, table header, footer); keep one spare row at the bottom.
+	maxRows := h - 7
+	if maxRows < 1 {
+		maxRows = 1
 	}
 
 	// Sort active by bytes desc (more movement first)
@@ -371,7 +475,7 @@ func (lr *LiveRenderer) render(final bool) {
 			break
 		}
 		shown++
-		fmt.Fprintln(os.Stdout, renderFileRow(fs, w, lr))
+		lines = append(lines, renderFileRow(fs, lw, lr))
 	}
 
 	// If space remains, show recently finished or queued small set
@@ -387,16 +491,87 @@ func (lr *LiveRenderer) render(final bool) {
 			if shown >= maxRows {
 				break
 			}
-			fmt.Fprintln(os.Stdout, renderFileRow(fs, w, lr))
+			lines = append(lines, renderFileRow(fs, lw, lr))
 			shown++
 		}
 	}
 
 	// Footer hint
-	if lr.supports {
-		fmt.Fprintln(os.Stdout, dim(fmt.Sprintf("Press Ctrl+C to cancel • %s %s",
-			runtime.GOOS, runtime.GOARCH)))
+	lines = append(lines, lr.dim(fmt.Sprintf("Press Ctrl+C to cancel • %s %s",
+		runtime.GOOS, runtime.GOARCH)))
+
+	// Keep every row within the terminal width so nothing wraps and shifts
+	// the cursor-addressed layout.
+	for i, line := range lines {
+		lines[i] = ansi.Truncate(line, lw, "")
 	}
+	lr.flush(lines, lw)
+}
+
+// flush writes only the rows that changed since the previous frame using
+// absolute cursor addressing and erase-to-end-of-line. The screen is never
+// cleared between frames, which is what keeps the live view flicker-free.
+func (lr *LiveRenderer) flush(lines []string, w int) {
+	var b strings.Builder
+	prev := lr.lastLines
+	full := prev == nil || lr.lastWidth != w
+	for i, line := range lines {
+		if !full && i < len(prev) && prev[i] == line {
+			continue
+		}
+		fmt.Fprintf(&b, "\x1b[%d;1H%s\x1b[K", i+1, line)
+	}
+	// Erase rows that were part of the previous frame but are gone now.
+	for i := len(lines); i < len(prev); i++ {
+		fmt.Fprintf(&b, "\x1b[%d;1H\x1b[K", i+1)
+	}
+	if b.Len() > 0 {
+		_, _ = os.Stdout.WriteString(b.String())
+	}
+	lr.lastLines = append(lr.lastLines[:0], lines...)
+	lr.lastWidth = w
+}
+
+// printFinalSummary writes the download outcome on the normal screen after the
+// alternate-screen progress view has been torn down.
+func (lr *LiveRenderer) printFinalSummary() {
+	lr.mu.Lock()
+	msg := lr.doneMsg
+	warnings := append([]string(nil), lr.warnings...)
+	var aggBytes, aggTotal int64
+	var doneCnt, skipCnt, errCnt int
+	for _, fs := range lr.files {
+		aggTotal += fs.total
+		if fs.bytes > 0 {
+			aggBytes += fs.bytes
+		} else if fs.status == "done" || fs.status == "skip" {
+			aggBytes += fs.total
+		}
+		switch fs.status {
+		case "done":
+			doneCnt++
+		case "skip":
+			skipCnt++
+		case "error":
+			errCnt++
+		}
+	}
+	lr.mu.Unlock()
+
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+	if msg != "" {
+		fmt.Println(msg)
+		return
+	}
+	// Interrupted or failed before the downloader reported completion.
+	prog := float64(0)
+	if aggTotal > 0 {
+		prog = float64(aggBytes) / float64(aggTotal)
+	}
+	fmt.Printf("stopped: %s/%s (%s), %d done, %d skipped, %d failed\n",
+		humanBytes(aggBytes), humanBytes(aggTotal), percent(prog), doneCnt, skipCnt, errCnt)
 }
 
 func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
@@ -511,17 +686,12 @@ func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
 	return fmt.Sprintf("%s  %s  %s  %s  %s", status, pad(name, fileW), progress, speedTxt, etaTxt)
 }
 
-func headerRow(cols []string, w int) string {
+func (lr *LiveRenderer) headerRow(cols []string, w int) string {
 	parts := make([]string, len(cols))
 	for i, c := range cols {
-		parts[i] = bold(c)
+		parts[i] = lr.bold(c)
 	}
-	s := strings.Join(parts, "  ")
-	if utf8.RuneCountInString(s) > w {
-		runes := []rune(s)
-		return string(runes[:w])
-	}
-	return s
+	return ansi.Truncate(strings.Join(parts, "  "), w, "")
 }
 
 func ellipsizeMiddle(s string, w int) string {
@@ -537,7 +707,8 @@ func ellipsizeMiddle(s string, w int) string {
 }
 
 func pad(s string, w int) string {
-	r := utf8.RuneCountInString(s)
+	// Measure printable width so ANSI color codes don't eat into the padding.
+	r := ansi.StringWidth(s)
 	if r >= w {
 		return s
 	}
@@ -628,5 +799,16 @@ func colorize(s, style string, lr *LiveRenderer) string {
 	}
 }
 
-func bold(s string) string { return "\x1b[1m" + s + "\x1b[0m" }
-func dim(s string) string  { return "\x1b[2m" + s + "\x1b[0m" }
+func (lr *LiveRenderer) bold(s string) string {
+	if lr.noColor || !lr.supports {
+		return s
+	}
+	return "\x1b[1m" + s + "\x1b[0m"
+}
+
+func (lr *LiveRenderer) dim(s string) string {
+	if lr.noColor || !lr.supports {
+		return s
+	}
+	return "\x1b[2m" + s + "\x1b[0m"
+}

@@ -1,0 +1,167 @@
+// Copyright 2025
+// SPDX-License-Identifier: Apache-2.0
+
+package tui
+
+import (
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bodaay/HuggingFaceModelDownloader/pkg/hfdownloader"
+)
+
+// captureStdout redirects os.Stdout to a pipe for the duration of fn and
+// returns everything written to it.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+	fn()
+	os.Stdout = orig
+	_ = w.Close()
+	out, err := io.ReadAll(r)
+	_ = r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+func TestLiveRendererNonInteractiveLogsTransitions(t *testing.T) {
+	var ui *LiveRenderer
+	out := captureStdout(t, func() {
+		ui = NewLiveRenderer(hfdownloader.Job{Repo: "owner/repo"}, hfdownloader.Settings{})
+		h := ui.Handler()
+		h(hfdownloader.ProgressEvent{Event: "scan_start"})
+		h(hfdownloader.ProgressEvent{Event: "file_start", Path: "a.bin", Total: 10})
+		// Repeated phase events must be announced only once per file.
+		h(hfdownloader.ProgressEvent{Event: "file_assemble", Path: "a.bin", Downloaded: 5})
+		h(hfdownloader.ProgressEvent{Event: "file_assemble", Path: "a.bin", Downloaded: 10})
+		h(hfdownloader.ProgressEvent{Event: "file_done", Path: "a.bin"})
+		h(hfdownloader.ProgressEvent{Event: "done", Message: "completed"})
+		ui.Close()
+	})
+	if strings.Contains(out, "\x1b[") {
+		t.Fatalf("plain output must not contain ANSI escapes, got %q", out)
+	}
+	for _, want := range []string{
+		"Scanning owner/repo@main ...",
+		"downloading: a.bin (10 bytes)",
+		"assembling: a.bin",
+		"done: a.bin",
+		"completed",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	if n := strings.Count(out, "assembling: a.bin"); n != 1 {
+		t.Errorf("assembling logged %d times, want 1:\n%s", n, out)
+	}
+}
+
+func TestLiveRendererRenderUpdatesInPlace(t *testing.T) {
+	job := hfdownloader.Job{Repo: "owner/repo"}
+	cfg := hfdownloader.Settings{Concurrency: 8, MaxActiveDownloads: 3}
+	lr := &LiveRenderer{
+		job:      job,
+		cfg:      cfg,
+		start:    time.Now(),
+		files:    map[string]*fileState{},
+		noColor:  true,
+		supports: true,
+	}
+	lr.files["a.bin"] = &fileState{path: "a.bin", total: 100, bytes: 50, status: "downloading"}
+
+	out := captureStdout(t, func() {
+		lr.render()
+		lr.render() // nothing changed: no output at all
+	})
+	if strings.Contains(out, "\x1b[2J") {
+		t.Errorf("render must not clear the whole screen each frame:\n%q", out)
+	}
+	if n := strings.Count(out, "Repo: owner/repo"); n != 1 {
+		t.Errorf("frame written %d times, want 1:\n%q", n, out)
+	}
+	for _, want := range []string{"\x1b[1;1H", "\x1b[6;1H", "\x1b[K"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%q", want, out)
+		}
+	}
+
+	// Progress change: only the changed rows (totals + file row) are repainted.
+	lr.files["a.bin"].bytes = 75
+	out = captureStdout(t, func() { lr.render() })
+	if strings.Contains(out, "\x1b[1;1H") || strings.Contains(out, "\x1b[5;1H") {
+		t.Errorf("unchanged header rows were repainted:\n%q", out)
+	}
+	for _, want := range []string{"\x1b[3;1H", "\x1b[6;1H"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("changed row %q missing:\n%q", want, out)
+		}
+	}
+}
+
+func TestLiveRendererCloseRestoresScreenAndPrintsSummary(t *testing.T) {
+	loopDone := make(chan struct{})
+	close(loopDone) // no loop goroutine in unit tests
+	lr := &LiveRenderer{
+		job:       hfdownloader.Job{Repo: "owner/repo"},
+		cfg:       hfdownloader.Settings{},
+		start:     time.Now(),
+		done:      make(chan struct{}),
+		loopDone:  loopDone,
+		files:     map[string]*fileState{},
+		noColor:   true,
+		supports:  true,
+		altScreen: true,
+		hideCur:   true,
+		doneMsg:   "download complete (downloaded 1, skipped 0)",
+	}
+	lr.files["a.bin"] = &fileState{path: "a.bin", total: 10, bytes: 10, status: "done"}
+
+	out := captureStdout(t, func() { lr.Close() })
+	leave := strings.Index(out, "\x1b[?25h\x1b[?1049l")
+	if leave < 0 {
+		t.Fatalf("Close did not leave the alternate screen and restore the cursor: %q", out)
+	}
+	if !strings.Contains(out[leave:], "download complete (downloaded 1, skipped 0)") {
+		t.Errorf("final summary missing after leaving the alternate screen: %q", out)
+	}
+	// Close must be idempotent.
+	if second := captureStdout(t, func() { lr.Close() }); second != "" {
+		t.Errorf("second Close wrote %q, want nothing", second)
+	}
+}
+
+func TestLiveRendererCloseInterruptedSummary(t *testing.T) {
+	loopDone := make(chan struct{})
+	close(loopDone)
+	lr := &LiveRenderer{
+		job:       hfdownloader.Job{Repo: "owner/repo"},
+		cfg:       hfdownloader.Settings{},
+		start:     time.Now(),
+		done:      make(chan struct{}),
+		loopDone:  loopDone,
+		files:     map[string]*fileState{},
+		noColor:   true,
+		supports:  true,
+		altScreen: true,
+		hideCur:   true,
+	}
+	lr.files["a.bin"] = &fileState{path: "a.bin", total: 10, bytes: 5, status: "downloading"}
+	lr.files["b.bin"] = &fileState{path: "b.bin", total: 10, status: "error"}
+
+	out := captureStdout(t, func() { lr.Close() })
+	if !strings.Contains(out, "stopped:") || !strings.Contains(out, "1 failed") {
+		t.Errorf("interrupted summary missing: %q", out)
+	}
+}
