@@ -270,6 +270,12 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 			fs.status = "done"
 		}
 		fs.bytes = fs.total
+		// Skipped files never get a file_start event, so give them a timestamp
+		// here; otherwise every skipped file shares the zero time and would sort
+		// in arbitrary map order from frame to frame.
+		if fs.started.IsZero() {
+			fs.started = time.Now()
+		}
 	case "retry":
 		fs := lr.ensure(ev.Path)
 		fs.stage = "retry"
@@ -465,8 +471,14 @@ func (lr *LiveRenderer) render() {
 		maxRows = 1
 	}
 
-	// Sort active by bytes desc (more movement first)
-	sort.Slice(active, func(i, j int) bool { return active[i].bytes > active[j].bytes })
+	// Sort active by bytes desc (more movement first), with a deterministic
+	// path tie-break so equal progress doesn't shuffle rows between frames.
+	sort.Slice(active, func(i, j int) bool {
+		if active[i].bytes != active[j].bytes {
+			return active[i].bytes > active[j].bytes
+		}
+		return active[i].path < active[j].path
+	})
 
 	// Compose rows
 	shown := 0
@@ -486,7 +498,14 @@ func (lr *LiveRenderer) render() {
 				rest = append(rest, fs)
 			}
 		}
-		sort.Slice(rest, func(i, j int) bool { return rest[i].started.After(rest[j].started) })
+		// Most recently started/finished first; the path tie-break keeps the
+		// order stable when timestamps are equal (e.g. legacy/skip entries).
+		sort.Slice(rest, func(i, j int) bool {
+			if !rest[i].started.Equal(rest[j].started) {
+				return rest[i].started.After(rest[j].started)
+			}
+			return rest[i].path < rest[j].path
+		})
 		for _, fs := range rest {
 			if shown >= maxRows {
 				break

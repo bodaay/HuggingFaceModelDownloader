@@ -110,6 +110,37 @@ func TestLiveRendererRenderUpdatesInPlace(t *testing.T) {
 	}
 }
 
+func TestLiveRendererSkippedRowsKeepStableOrder(t *testing.T) {
+	lr := &LiveRenderer{
+		job:      hfdownloader.Job{Repo: "owner/repo"},
+		cfg:      hfdownloader.Settings{Concurrency: 8, MaxActiveDownloads: 3},
+		start:    time.Now(),
+		files:    map[string]*fileState{},
+		noColor:  true,
+		supports: true,
+	}
+	// Skipped files without a file_start event share the zero timestamp, so
+	// only the path tie-break keeps their row order deterministic.
+	for _, name := range []string{"d.bin", "a.bin", "c.bin", "b.bin"} {
+		lr.files[name] = &fileState{path: name, total: 10, bytes: 10, status: "skip"}
+	}
+
+	renderFull := func() string {
+		lr.lastLines = nil
+		lr.lastWidth = 0
+		return captureStdout(t, func() { lr.render() })
+	}
+	first := renderFull()
+	for i := 0; i < 20; i++ {
+		if out := renderFull(); out != first {
+			t.Fatalf("render %d changed skipped row order:\nfirst:\n%q\nafter:\n%q", i, first, out)
+		}
+	}
+	if strings.Index(first, "a.bin") > strings.Index(first, "b.bin") {
+		t.Errorf("skipped rows not sorted by path tie-break:\n%q", first)
+	}
+}
+
 func TestLiveRendererCloseRestoresScreenAndPrintsSummary(t *testing.T) {
 	loopDone := make(chan struct{})
 	close(loopDone) // no loop goroutine in unit tests
