@@ -68,7 +68,7 @@ type fileState struct {
 	path   string
 	total  int64
 	bytes  int64
-	status string // "queued","downloading","done","skip","error"
+	status string // "queued","checking","downloading","done","skip","error"
 	err    string
 
 	// stage is a sub-state of "downloading" once bytes stop flowing:
@@ -82,7 +82,8 @@ type fileState struct {
 	smoothedSpeed float64 // EMA smoothed per-file speed
 
 	// metrics
-	started time.Time
+	started  time.Time // when the file entered active processing (check/download)
+	finished time.Time // when the file completed, was skipped, or failed
 }
 
 // EMA smoothing factor (0.1 = very smooth, 0.5 = responsive)
@@ -225,6 +226,17 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		fs.status = "queued"
 		lr.totalFiles++
 		lr.totalBytes += ev.Total
+	case "file_check":
+		// Local skip check in progress; the file is either skipped or moves
+		// on to file_start once the check returns.
+		fs := lr.ensure(ev.Path)
+		if ev.Total > 0 {
+			fs.total = ev.Total
+		}
+		fs.status = "checking"
+		if fs.started.IsZero() {
+			fs.started = time.Now()
+		}
 	case "file_start":
 		fs := lr.ensure(ev.Path)
 		fs.total = ev.Total
@@ -270,11 +282,13 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 			fs.status = "done"
 		}
 		fs.bytes = fs.total
-		// Skipped files never get a file_start event, so give them a timestamp
-		// here; otherwise every skipped file shares the zero time and would sort
-		// in arbitrary map order from frame to frame.
+		fs.finished = time.Now()
+		// Skipped files never get a file_start event (and older callers may
+		// not emit file_check), so give them a start timestamp too; otherwise
+		// every skipped file shares the zero time and would sort in arbitrary
+		// map order from frame to frame.
 		if fs.started.IsZero() {
-			fs.started = time.Now()
+			fs.started = fs.finished
 		}
 	case "retry":
 		fs := lr.ensure(ev.Path)
@@ -283,6 +297,9 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		fs := lr.ensure(ev.Path)
 		fs.status = "error"
 		fs.err = ev.Message
+		if fs.finished.IsZero() {
+			fs.finished = time.Now()
+		}
 	case "warning":
 		lr.warnings = append(lr.warnings, ev.Message)
 	case "done":
@@ -368,7 +385,7 @@ func (lr *LiveRenderer) render() {
 	var active []*fileState
 	var doneCnt, skipCnt, errCnt int
 	for _, fs := range lr.files {
-		if fs.status == "downloading" {
+		if fs.status == "downloading" || fs.status == "checking" {
 			active = append(active, fs)
 		}
 		if fs.status == "done" {
@@ -499,11 +516,18 @@ func (lr *LiveRenderer) render() {
 				rest = append(rest, fs)
 			}
 		}
-		// Most recently started/finished first; the path tie-break keeps the
-		// order stable when timestamps are equal (e.g. legacy/skip entries).
+		// Most recently finished first; the path tie-break keeps the order
+		// stable when timestamps are equal (e.g. legacy entries).
 		sort.Slice(rest, func(i, j int) bool {
-			if !rest[i].started.Equal(rest[j].started) {
-				return rest[i].started.After(rest[j].started)
+			ti, tj := rest[i].finished, rest[j].finished
+			if ti.IsZero() {
+				ti = rest[i].started
+			}
+			if tj.IsZero() {
+				tj = rest[j].started
+			}
+			if !ti.Equal(tj) {
+				return ti.After(tj)
 			}
 			return rest[i].path < rest[j].path
 		})
@@ -616,6 +640,8 @@ func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
 	switch fs.status {
 	case "downloading":
 		st, col = "▶", "fg=yellow"
+	case "checking":
+		st, col = "…", "fg=cyan"
 	case "done":
 		st, col = "✓", "fg=green"
 	case "skip":

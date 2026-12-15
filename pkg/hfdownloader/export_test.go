@@ -354,3 +354,59 @@ func TestCopyRepoCache_PreservesHardlinks(t *testing.T) {
 		t.Error("mirrored snapshot entry is a separate copy of its blob")
 	}
 }
+
+// Files must announce a local check before the skip/download decision so
+// progress UIs can show a "checking" state.
+func TestDownload_EmitsFileCheckBeforeSkip(t *testing.T) {
+	hub := &fakeHub{
+		commit:        "0123456789abcdef0123456789abcdef01234567",
+		files:         map[string][]byte{"model.gguf": testPayload(2048)},
+		treeAcceptSHA: true,
+		fileAcceptSHA: true,
+	}
+	srv := httptest.NewServer(hub)
+	t.Cleanup(srv.Close)
+
+	cfg := Settings{Endpoint: srv.URL, CacheDir: t.TempDir(), Retries: 1}
+	if err := Download(context.Background(), Job{Repo: "o/r"}, cfg, nil); err != nil {
+		t.Fatalf("first Download: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []ProgressEvent
+	progress := func(ev ProgressEvent) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+	if err := Download(context.Background(), Job{Repo: "o/r"}, cfg, progress); err != nil {
+		t.Fatalf("second Download: %v", err)
+	}
+
+	checkIdx, skipIdx, startIdx := -1, -1, -1
+	for i, ev := range events {
+		if ev.Path != "model.gguf" {
+			continue
+		}
+		switch ev.Event {
+		case "file_check":
+			checkIdx = i
+		case "file_start":
+			startIdx = i
+		case "file_done":
+			if strings.Contains(ev.Message, "skip") {
+				skipIdx = i
+			}
+		}
+	}
+	switch {
+	case checkIdx < 0:
+		t.Fatalf("no file_check event emitted; events: %+v", events)
+	case skipIdx < 0:
+		t.Fatalf("no skip file_done event emitted; events: %+v", events)
+	case startIdx >= 0:
+		t.Errorf("skipped file unexpectedly emitted file_start")
+	case checkIdx > skipIdx:
+		t.Errorf("file_check (%d) emitted after skip file_done (%d)", checkIdx, skipIdx)
+	}
+}

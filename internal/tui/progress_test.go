@@ -166,6 +166,48 @@ func TestLiveRendererActiveRowsKeepStartOrder(t *testing.T) {
 	}
 }
 
+func TestLiveRendererCheckingStatus(t *testing.T) {
+	lr := &LiveRenderer{
+		job:      hfdownloader.Job{Repo: "owner/repo"},
+		cfg:      hfdownloader.Settings{Concurrency: 8, MaxActiveDownloads: 3},
+		start:    time.Now(),
+		files:    map[string]*fileState{},
+		noColor:  true,
+		supports: true,
+	}
+	lr.apply(hfdownloader.ProgressEvent{Event: "plan_item", Path: "a.bin", Total: 100})
+	lr.apply(hfdownloader.ProgressEvent{Event: "file_check", Path: "a.bin", Total: 100})
+
+	out := captureStdout(t, func() { lr.render() })
+	if !strings.Contains(out, "checking") || !strings.Contains(out, "a.bin") {
+		t.Fatalf("checking row not shown:\n%q", out)
+	}
+	started := lr.files["a.bin"].started
+	if started.IsZero() {
+		t.Fatal("file_check should stamp started")
+	}
+
+	// Moving on to the actual download keeps the row's start timestamp.
+	lr.apply(hfdownloader.ProgressEvent{Event: "file_start", Path: "a.bin", Total: 100})
+	if !lr.files["a.bin"].started.Equal(started) {
+		t.Error("file_start changed the started timestamp set by file_check")
+	}
+
+	// A skipped file leaves the active region with a finish timestamp.
+	lr.apply(hfdownloader.ProgressEvent{Event: "file_done", Path: "a.bin", Message: "skip (size match)"})
+	if lr.files["a.bin"].finished.IsZero() {
+		t.Error("file_done should stamp finished")
+	}
+	lr.lastLines = nil
+	out = captureStdout(t, func() { lr.render() })
+	if strings.Contains(out, "checking") {
+		t.Errorf("checking row should be gone after skip:\n%q", out)
+	}
+	if !strings.Contains(out, "skip") {
+		t.Errorf("skipped row missing:\n%q", out)
+	}
+}
+
 func TestLiveRendererCloseRestoresScreenAndPrintsSummary(t *testing.T) {
 	loopDone := make(chan struct{})
 	close(loopDone) // no loop goroutine in unit tests

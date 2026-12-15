@@ -246,6 +246,7 @@ type Settings struct {
 // The Event field indicates the type of event:
 //   - "scan_start": Repository scanning has begun
 //   - "plan_item": A file has been added to the download plan
+//   - "file_check": Local skip check has started for a file
 //   - "file_start": Download of a file has started
 //   - "file_progress": Periodic progress update during download
 //   - "file_done": File download complete (check Message for "skip" info)

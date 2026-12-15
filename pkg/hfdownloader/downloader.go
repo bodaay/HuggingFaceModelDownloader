@@ -287,6 +287,10 @@ LOOP:
 				return
 			}
 
+			// Announce the local skip check so progress UIs can show a
+			// "checking" state while it runs.
+			emit(ProgressEvent{Event: "file_check", Path: finalRel, Total: it.Size})
+
 			// Check if we can skip
 			alreadyOK, reason, err := skipCheck()
 			if err != nil {
