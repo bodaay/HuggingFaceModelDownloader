@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -530,5 +531,80 @@ func TestCopyFileStreamCtxCanceled(t *testing.T) {
 	}
 	if _, statErr := os.Stat(dst); !os.IsNotExist(statErr) {
 		t.Error("destination should not exist after a canceled copy")
+	}
+}
+
+// When the plan already carries the file size, multipart downloads must not
+// send a preflight HEAD: a flaky connection there used to fail the file with
+// no retry even though the range requests themselves would have worked.
+func TestDownload_MultipartSkipsHeadWhenSizeKnown(t *testing.T) {
+	data := testPayload(4096)
+	hub := &fakeHub{
+		commit:        "0123456789abcdef0123456789abcdef01234567",
+		files:         map[string][]byte{"model.gguf": data},
+		treeAcceptSHA: true,
+		fileAcceptSHA: true,
+	}
+	var heads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			heads.Add(1)
+		}
+		hub.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := Settings{
+		Endpoint:           srv.URL,
+		OutputDir:          t.TempDir(),
+		Retries:            0,
+		MultipartThreshold: "1024",
+		Concurrency:        4,
+	}
+	// Pin the revision so the planner doesn't do its own resolve probe.
+	job := Job{Repo: "o/r", Revision: hub.commit}
+	if err := Download(context.Background(), job, cfg, nil); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if got := heads.Load(); got != 0 {
+		t.Errorf("multipart sent %d HEAD requests with known size, want 0", got)
+	}
+	got, err := os.ReadFile(filepath.Join(cfg.OutputDir, "o", "r", "model.gguf"))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("downloaded file mismatch: err=%v len=%d", err, len(got))
+	}
+}
+
+// User cancellation is an abort, not per-file failures: no per-file error
+// events should be emitted when the parent context is canceled.
+func TestDownload_CancelDoesNotEmitPerFileErrors(t *testing.T) {
+	hub := &fakeHub{
+		commit:        "0123456789abcdef0123456789abcdef01234567",
+		files:         map[string][]byte{"model.gguf": testPayload(2048)},
+		treeAcceptSHA: true,
+		fileAcceptSHA: true,
+		fileDelay:     300 * time.Millisecond,
+	}
+	srv := httptest.NewServer(hub)
+	t.Cleanup(srv.Close)
+
+	var mu sync.Mutex
+	var events []ProgressEvent
+	progress := func(ev ProgressEvent) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	cfg := Settings{Endpoint: srv.URL, OutputDir: t.TempDir(), Retries: 0}
+	err := Download(ctx, Job{Repo: "o/r"}, cfg, progress)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Download err = %v, want context.DeadlineExceeded", err)
+	}
+	for _, ev := range events {
+		if ev.Event == "error" {
+			t.Errorf("cancel emitted per-file error event: %+v", ev)
+		}
 	}
 }

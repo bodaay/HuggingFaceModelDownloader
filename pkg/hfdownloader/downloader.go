@@ -250,6 +250,12 @@ LOOP:
 			// so UIs can mark the row as failed immediately) and to the error
 			// collector that Download returns once all workers finish.
 			fail := func(err error) {
+				// A user-initiated cancel (or parent deadline) is an abort,
+				// not a per-file failure: let Download return ctx.Err()
+				// instead of marking every active row as failed.
+				if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+					return
+				}
 				emit(ProgressEvent{Level: "error", Event: "error", Path: finalRel, Message: err.Error()})
 				select {
 				case errCh <- err:
@@ -730,6 +736,59 @@ func removeMultipartParts(dst string) {
 	_ = os.Remove(multipartLayoutFile(dst))
 }
 
+// multipartHead resolves a file's size with HEAD when the plan doesn't have
+// one, retrying retryable network/HTTP failures with the configured backoff.
+func multipartHead(ctx context.Context, httpc *http.Client, token string, cfg Settings, it PlanItem, emit func(ProgressEvent)) (int64, error) {
+	retry := newRetry(cfg)
+	var lastErr error
+	for attempt := 0; attempt <= cfg.Retries; attempt++ {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		req, _ := http.NewRequestWithContext(ctx, "HEAD", it.URL, nil)
+		addAuth(req, token)
+		resp, err := httpc.Do(req)
+		var serverWait time.Duration
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			lastErr = err
+		} else {
+			status := resp.StatusCode
+			clen := resp.Header.Get("Content-Length")
+			serverWait = retryAfter(resp)
+			resp.Body.Close()
+			if status >= 400 {
+				apiErr := downloadStatusError(resp, it)
+				if !apiErr.IsRetryable() {
+					return 0, apiErr
+				}
+				lastErr = apiErr
+			} else {
+				var n int64
+				if clen != "" {
+					fmt.Sscan(clen, &n)
+				}
+				return n, nil
+			}
+		}
+		if attempt < cfg.Retries {
+			if emit != nil {
+				emit(ProgressEvent{Event: "retry", Path: it.RelativePath, Attempt: attempt + 1, Message: lastErr.Error()})
+			}
+			d := retry.Next()
+			if serverWait > d {
+				d = serverWait
+			}
+			if !sleepCtx(ctx, d) {
+				return 0, ctx.Err()
+			}
+		}
+	}
+	return 0, lastErr
+}
+
 // globEscape escapes glob metacharacters so a literal path can prefix a pattern.
 func globEscape(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`)
@@ -742,26 +801,16 @@ func globEscape(s string) string {
 
 // downloadMultipart downloads a file using multiple parallel range requests.
 func downloadMultipart(ctx context.Context, httpc *http.Client, token string, job Job, cfg Settings, it PlanItem, dst string, emit func(ProgressEvent)) error {
-	// HEAD to resolve size
-	req, _ := http.NewRequestWithContext(ctx, "HEAD", it.URL, nil)
-	addAuth(req, token)
-	resp, err := httpc.Do(req)
-	if err != nil {
-		return err
-	}
-	resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		if apiErr := downloadStatusError(resp, it); !apiErr.IsRetryable() {
-			return apiErr
-		}
-	}
-
+	// Only probe with HEAD when the plan doesn't carry a size. For LFS files
+	// the size is already known, and an extra HEAD here used to make flaky
+	// CDN connections fail the whole file without any retry; the range
+	// requests below already surface HTTP/network errors (with retries).
 	if it.Size == 0 {
-		if clen := resp.Header.Get("Content-Length"); clen != "" {
-			var n int64
-			fmt.Sscan(clen, &n)
-			it.Size = n
+		n, err := multipartHead(ctx, httpc, token, cfg, it, emit)
+		if err != nil {
+			return err
 		}
+		it.Size = n
 	}
 	if it.Size == 0 {
 		return downloadSingle(ctx, httpc, token, job, cfg, it, dst, emit)
