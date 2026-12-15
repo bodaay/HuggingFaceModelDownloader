@@ -323,6 +323,42 @@ func TestLiveRendererColumnLayout(t *testing.T) {
 	}
 }
 
+func TestLiveRendererSpeedDisplayByStatus(t *testing.T) {
+	lr := &LiveRenderer{noColor: true, supports: true, files: map[string]*fileState{}}
+	lay := computeRowLayout(160)
+
+	// Finished/skipped rows must not show a decaying fake transfer speed.
+	skip := &fileState{path: "a.bin", total: 100, bytes: 100, status: "skip"}
+	row := renderFileRow(skip, lay, lr)
+	if strings.Contains(row, "B/s") {
+		t.Errorf("skip row should not show a speed: %q", row)
+	}
+	if got := strings.Count(row, "—"); got != 2 {
+		t.Errorf("skip row should show dashes for speed and ETA, got %d: %q", got, row)
+	}
+
+	// Checking with hashing progress shows hashing throughput.
+	check := &fileState{
+		path:           "b.bin",
+		total:          100,
+		status:         "checking",
+		stageBytes:     50,
+		checkLastBytes: 0,
+		checkLastTime:  time.Now().Add(-time.Second),
+	}
+	row = renderFileRow(check, lay, lr)
+	if !strings.Contains(row, "B/s") {
+		t.Errorf("checking row with hash progress should show hashing speed: %q", row)
+	}
+
+	// Indeterminate checking (no byte progress) has no speed.
+	checkNoProgress := &fileState{path: "c.bin", total: 100, status: "checking"}
+	row = renderFileRow(checkNoProgress, lay, lr)
+	if strings.Contains(row, "B/s") {
+		t.Errorf("indeterminate checking row should not show a speed: %q", row)
+	}
+}
+
 func TestLiveRendererErrorMarksFailedFile(t *testing.T) {
 	lr := &LiveRenderer{
 		job:      hfdownloader.Job{Repo: "owner/repo"},

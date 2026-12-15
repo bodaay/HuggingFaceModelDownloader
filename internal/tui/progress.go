@@ -87,6 +87,11 @@ type fileState struct {
 	// metrics
 	started  time.Time // when the file entered active processing (check/download)
 	finished time.Time // when the file completed, was skipped, or failed
+
+	// hashing speed while checking an existing local file
+	checkLastBytes int64
+	checkLastTime  time.Time
+	checkSpeed     float64
 }
 
 // EMA smoothing factor (0.1 = very smooth, 0.5 = responsive)
@@ -402,6 +407,7 @@ func (lr *LiveRenderer) render() {
 	// aggregate totals - compute from individual file states (more accurate)
 	var aggBytes int64
 	var aggTotal int64
+	var speedBytes int64
 	var active []*fileState
 	var doneCnt, skipCnt, errCnt int
 	for _, fs := range lr.files {
@@ -424,6 +430,12 @@ func (lr *LiveRenderer) render() {
 		} else if fs.status == "done" || fs.status == "skip" {
 			aggBytes += fs.total
 		}
+		// Skipped files jump from 0 to their full size when they complete;
+		// exclude that from the speed sample so it doesn't show up as a fake
+		// burst of transfer speed.
+		if fs.status != "skip" {
+			speedBytes += fs.bytes
+		}
 	}
 	// Use computed total if we have files, otherwise fall back to plan_item total
 	if aggTotal > 0 {
@@ -437,7 +449,7 @@ func (lr *LiveRenderer) render() {
 	// overall speed (EMA smoothed)
 	now := time.Now()
 	if !lr.lastTick.IsZero() && now.After(lr.lastTick) {
-		deltaB := aggBytes - lr.lastTotalBytes
+		deltaB := speedBytes - lr.lastTotalBytes
 		deltaT := now.Sub(lr.lastTick).Seconds()
 		if deltaT > 0.05 { // Only update if enough time passed (50ms min)
 			instantSpeed := float64(deltaB) / deltaT
@@ -445,11 +457,11 @@ func (lr *LiveRenderer) render() {
 				lr.smoothedSpeed = smoothSpeed(instantSpeed, lr.smoothedSpeed)
 			}
 			lr.lastTick = now
-			lr.lastTotalBytes = aggBytes
+			lr.lastTotalBytes = speedBytes
 		}
 	} else if lr.lastTick.IsZero() {
 		lr.lastTick = now
-		lr.lastTotalBytes = aggBytes
+		lr.lastTotalBytes = speedBytes
 	}
 	speed := lr.smoothedSpeed
 
@@ -727,10 +739,11 @@ func renderFileRow(fs *fileState, lay rowLayout, lr *LiveRenderer) string {
 		}
 	}
 	checking := fs.status == "checking"
+	checkingProgress := checking && fs.stageBytes > 0 && fs.total > 0
 	stagePhase := fs.status == "downloading" && (fs.stage == "merge" || fs.stage == "verify")
 	var bar, progTxt string
 	switch {
-	case checking && fs.stageBytes > 0 && fs.total > 0:
+	case checkingProgress:
 		// Local file hashing during the skip check: show real check progress.
 		p = float64(fs.stageBytes) / float64(fs.total)
 		if p > 1 {
@@ -763,35 +776,68 @@ func renderFileRow(fs *fileState, lay rowLayout, lr *LiveRenderer) string {
 	}
 	progress := bar + fit(progTxt, textW)
 
-	// speed (per-file, EMA smoothed)
+	// speed / eta
 	now := time.Now()
-	if !fs.lastTime.IsZero() {
-		dt := now.Sub(fs.lastTime).Seconds()
-		if dt > 0.05 { // Only update if enough time passed (50ms min)
-			delta := fs.bytes - fs.lastBytes
-			instantSpeed := float64(delta) / dt
-			if instantSpeed >= 0 {
-				fs.smoothedSpeed = smoothSpeed(instantSpeed, fs.smoothedSpeed)
+	var speedTxt, etaTxt string
+	switch {
+	case checking:
+		// Show hashing throughput when the check reports byte progress;
+		// otherwise there is no speed to display (never a download speed).
+		if checkingProgress {
+			if !fs.checkLastTime.IsZero() {
+				dt := now.Sub(fs.checkLastTime).Seconds()
+				if dt > 0.05 {
+					delta := fs.stageBytes - fs.checkLastBytes
+					if delta >= 0 {
+						fs.checkSpeed = smoothSpeed(float64(delta)/dt, fs.checkSpeed)
+					}
+					fs.checkLastTime = now
+					fs.checkLastBytes = fs.stageBytes
+				}
+			} else {
+				fs.checkLastTime = now
+				fs.checkLastBytes = fs.stageBytes
 			}
+		}
+		if fs.checkSpeed > 0 {
+			speedTxt = fit(humanBytes(int64(fs.checkSpeed))+"/s", lay.speedW)
+		} else {
+			speedTxt = fit("—", lay.speedW)
+		}
+		etaTxt = fit("—", lay.etaW)
+	case fs.status != "downloading":
+		// Finished/skipped/failed rows have no transfer speed or ETA; showing
+		// one would only be the completion jump decaying to zero.
+		speedTxt = fit("—", lay.speedW)
+		etaTxt = fit("—", lay.etaW)
+	default:
+		// downloading: per-file speed (EMA smoothed)
+		if !fs.lastTime.IsZero() {
+			dt := now.Sub(fs.lastTime).Seconds()
+			if dt > 0.05 { // Only update if enough time passed (50ms min)
+				delta := fs.bytes - fs.lastBytes
+				instantSpeed := float64(delta) / dt
+				if instantSpeed >= 0 {
+					fs.smoothedSpeed = smoothSpeed(instantSpeed, fs.smoothedSpeed)
+				}
+				fs.lastTime = now
+				fs.lastBytes = fs.bytes
+			}
+		} else {
 			fs.lastTime = now
 			fs.lastBytes = fs.bytes
 		}
-	} else {
-		fs.lastTime = now
-		fs.lastBytes = fs.bytes
+		speed := fs.smoothedSpeed
+		speedTxt = fit(humanBytes(int64(speed))+"/s", lay.speedW)
+		eta := "—"
+		if stagePhase {
+			speedTxt = fit("—", lay.speedW)
+		} else if speed > 0 && fs.total > 0 && fs.bytes < fs.total {
+			rem := float64(fs.total-fs.bytes) / speed
+			eta = fmtDuration(time.Duration(rem) * time.Second)
+		}
+		etaTxt = fit(eta, lay.etaW)
 	}
-	speed := fs.smoothedSpeed
-	speedTxt := fit(humanBytes(int64(speed))+"/s", lay.speedW)
-
-	// eta (use smoothed speed for stable ETA)
-	eta := "—"
-	if stagePhase || checking {
-		speedTxt = fit("—", lay.speedW)
-	} else if speed > 0 && fs.total > 0 && fs.bytes < fs.total {
-		rem := float64(fs.total-fs.bytes) / speed
-		eta = fmtDuration(time.Duration(rem) * time.Second)
-	}
-	etaTxt := fit(eta, lay.etaW)
 
 	return fmt.Sprintf("%s  %s  %s  %s  %s", status, name, progress, speedTxt, etaTxt)
 }
