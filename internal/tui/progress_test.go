@@ -141,6 +141,31 @@ func TestLiveRendererSkippedRowsKeepStableOrder(t *testing.T) {
 	}
 }
 
+func TestLiveRendererActiveRowsKeepStartOrder(t *testing.T) {
+	lr := &LiveRenderer{
+		job:      hfdownloader.Job{Repo: "owner/repo"},
+		cfg:      hfdownloader.Settings{Concurrency: 8, MaxActiveDownloads: 3},
+		start:    time.Now(),
+		files:    map[string]*fileState{},
+		noColor:  true,
+		supports: true,
+	}
+	lr.apply(hfdownloader.ProgressEvent{Event: "plan_item", Path: "first.bin", Total: 100})
+	lr.apply(hfdownloader.ProgressEvent{Event: "plan_item", Path: "second.bin", Total: 100})
+	lr.apply(hfdownloader.ProgressEvent{Event: "file_start", Path: "first.bin", Total: 100})
+	lr.apply(hfdownloader.ProgressEvent{Event: "file_start", Path: "second.bin", Total: 100})
+	// The second file has more progress; rows must still follow start order.
+	lr.apply(hfdownloader.ProgressEvent{Event: "file_progress", Path: "first.bin", Downloaded: 10})
+	lr.apply(hfdownloader.ProgressEvent{Event: "file_progress", Path: "second.bin", Downloaded: 90})
+
+	out := captureStdout(t, func() { lr.render() })
+	i1 := strings.Index(out, "first.bin")
+	i2 := strings.Index(out, "second.bin")
+	if i1 < 0 || i2 < 0 || i1 > i2 {
+		t.Fatalf("active rows should follow start order, got:\n%q", out)
+	}
+}
+
 func TestLiveRendererCloseRestoresScreenAndPrintsSummary(t *testing.T) {
 	loopDone := make(chan struct{})
 	close(loopDone) // no loop goroutine in unit tests

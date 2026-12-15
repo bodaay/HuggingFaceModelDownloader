@@ -471,11 +471,12 @@ func (lr *LiveRenderer) render() {
 		maxRows = 1
 	}
 
-	// Sort active by bytes desc (more movement first), with a deterministic
-	// path tie-break so equal progress doesn't shuffle rows between frames.
+	// Keep active rows in download start order so they never swap positions
+	// when one file's progress overtakes another. The path tie-break keeps
+	// the order deterministic if two files start at the same instant.
 	sort.Slice(active, func(i, j int) bool {
-		if active[i].bytes != active[j].bytes {
-			return active[i].bytes > active[j].bytes
+		if !active[i].started.Equal(active[j].started) {
+			return active[i].started.Before(active[j].started)
 		}
 		return active[i].path < active[j].path
 	})
