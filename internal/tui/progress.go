@@ -78,11 +78,12 @@ type fileState struct {
 	stage      string
 	stageBytes int64
 
-	// sliding-window speed samples/rates for downloads and local hash checks
-	dlSamples  []speedPoint
-	dlSpeed    float64
-	chkSamples []speedPoint
-	chkSpeed   float64
+	// sliding-window speed samples/rates for downloads and stage work
+	// (checking, assembling/merging, verifying)
+	dlSamples    []speedPoint
+	dlSpeed      float64
+	stageSamples []speedPoint
+	stageSpeed   float64
 
 	// metrics
 	started  time.Time // when the file entered active processing (check/download)
@@ -211,7 +212,7 @@ func (lr *LiveRenderer) Handler() hfdownloader.ProgressFunc {
 }
 
 func (lr *LiveRenderer) loop() {
-	ticker := time.NewTicker(150 * time.Millisecond)
+	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
@@ -262,6 +263,10 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		// on to file_start once the check returns. Downloaded carries bytes
 		// hashed so far when the check is computing a local file hash.
 		fs := lr.ensure(ev.Path)
+		if fs.status != "checking" {
+			fs.stageSamples = nil
+			fs.stageSpeed = 0
+		}
 		if ev.Total > 0 {
 			fs.total = ev.Total
 		}
@@ -278,8 +283,8 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		fs.status = "downloading"
 		fs.stage = ""
 		fs.stageBytes = 0
-		fs.chkSamples = nil
-		fs.chkSpeed = 0
+		fs.stageSamples = nil
+		fs.stageSpeed = 0
 		fs.dlSamples = nil
 		fs.dlSpeed = 0
 		if fs.started.IsZero() {
@@ -305,10 +310,16 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		}
 	case "file_assemble", "file_verify":
 		fs := lr.ensure(ev.Path)
-		fs.stage = "merge"
+		newStage := "merge"
 		if ev.Event == "file_verify" {
-			fs.stage = "verify"
+			newStage = "verify"
 		}
+		if fs.stage != newStage {
+			// New stage phase: measure its throughput from a clean sample set.
+			fs.stageSamples = nil
+			fs.stageSpeed = 0
+		}
+		fs.stage = newStage
 		fs.stageBytes = ev.Downloaded
 	case "file_done":
 		fs := lr.ensure(ev.Path)
@@ -329,8 +340,8 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		}
 		fs.dlSamples = nil
 		fs.dlSpeed = 0
-		fs.chkSamples = nil
-		fs.chkSpeed = 0
+		fs.stageSamples = nil
+		fs.stageSpeed = 0
 	case "retry":
 		fs := lr.ensure(ev.Path)
 		fs.stage = "retry"
@@ -347,8 +358,8 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		fs.finished = time.Now()
 		fs.dlSamples = nil
 		fs.dlSpeed = 0
-		fs.chkSamples = nil
-		fs.chkSpeed = 0
+		fs.stageSamples = nil
+		fs.stageSpeed = 0
 	case "warning":
 		lr.warnings = append(lr.warnings, ev.Message)
 	case "done":
@@ -795,33 +806,53 @@ func renderFileRow(fs *fileState, lay rowLayout, lr *LiveRenderer) string {
 	// speed / eta
 	now := time.Now()
 	var speedTxt, etaTxt string
+	stageETA := func(speed float64) string {
+		if speed > 0 && fs.total > 0 && fs.stageBytes < fs.total {
+			rem := float64(fs.total-fs.stageBytes) / speed
+			return fmtDuration(time.Duration(rem) * time.Second)
+		}
+		return "—"
+	}
 	switch {
 	case checking:
-		// Show hashing throughput when the check reports byte progress;
-		// otherwise there is no speed to display (never a download speed).
+		// Show hashing throughput/ETA when the check reports byte progress;
+		// indeterminate metadata checks have neither.
 		if checkingProgress {
-			fs.chkSamples, fs.chkSpeed = recordSpeed(fs.chkSamples, now, fs.stageBytes, speedWindow)
-		}
-		if fs.chkSpeed > 0 {
-			speedTxt = fit(humanBytes(int64(fs.chkSpeed))+"/s", lay.speedW)
+			fs.stageSamples, fs.stageSpeed = recordSpeed(fs.stageSamples, now, fs.stageBytes, speedWindow)
+			speed := fs.stageSpeed
+			if speed > 0 {
+				speedTxt = fit(humanBytes(int64(speed))+"/s", lay.speedW)
+			} else {
+				speedTxt = fit("—", lay.speedW)
+			}
+			etaTxt = fit(stageETA(speed), lay.etaW)
 		} else {
 			speedTxt = fit("—", lay.speedW)
+			etaTxt = fit("—", lay.etaW)
 		}
-		etaTxt = fit("—", lay.etaW)
 	case fs.status != "downloading":
 		// Finished/skipped/failed rows have no transfer speed or ETA; showing
 		// one would only be the completion jump decaying to zero.
 		speedTxt = fit("—", lay.speedW)
 		etaTxt = fit("—", lay.etaW)
+	case stagePhase:
+		// Assembling/verifying report processed bytes via stageBytes; show
+		// that phase's throughput and ETA.
+		fs.stageSamples, fs.stageSpeed = recordSpeed(fs.stageSamples, now, fs.stageBytes, speedWindow)
+		speed := fs.stageSpeed
+		if speed > 0 {
+			speedTxt = fit(humanBytes(int64(speed))+"/s", lay.speedW)
+		} else {
+			speedTxt = fit("—", lay.speedW)
+		}
+		etaTxt = fit(stageETA(speed), lay.etaW)
 	default:
 		// downloading: sliding-window average speed
 		fs.dlSamples, fs.dlSpeed = recordSpeed(fs.dlSamples, now, fs.bytes, speedWindow)
 		speed := fs.dlSpeed
 		speedTxt = fit(humanBytes(int64(speed))+"/s", lay.speedW)
 		eta := "—"
-		if stagePhase {
-			speedTxt = fit("—", lay.speedW)
-		} else if speed > 0 && fs.total > 0 && fs.bytes < fs.total {
+		if speed > 0 && fs.total > 0 && fs.bytes < fs.total {
 			rem := float64(fs.total-fs.bytes) / speed
 			eta = fmtDuration(time.Duration(rem) * time.Second)
 		}

@@ -337,24 +337,50 @@ func TestLiveRendererSpeedDisplayByStatus(t *testing.T) {
 		t.Errorf("skip row should show dashes for speed and ETA, got %d: %q", got, row)
 	}
 
-	// Checking with hashing progress shows hashing throughput.
+	// Checking with hashing progress shows hashing throughput and ETA.
 	check := &fileState{
-		path:       "b.bin",
-		total:      100,
-		status:     "checking",
-		stageBytes: 50,
-		chkSamples: []speedPoint{{t: time.Now().Add(-2 * time.Second), bytes: 0}},
+		path:         "b.bin",
+		total:        100,
+		status:       "checking",
+		stageBytes:   50,
+		stageSamples: []speedPoint{{t: time.Now().Add(-2 * time.Second), bytes: 0}},
 	}
 	row = renderFileRow(check, lay, lr)
 	if !strings.Contains(row, "B/s") {
 		t.Errorf("checking row with hash progress should show hashing speed: %q", row)
 	}
+	if !strings.Contains(row, "00:02") {
+		t.Errorf("checking row with hash progress should show ETA: %q", row)
+	}
 
-	// Indeterminate checking (no byte progress) has no speed.
+	// Indeterminate checking (no byte progress) has no speed or ETA.
 	checkNoProgress := &fileState{path: "c.bin", total: 100, status: "checking"}
 	row = renderFileRow(checkNoProgress, lay, lr)
 	if strings.Contains(row, "B/s") {
 		t.Errorf("indeterminate checking row should not show a speed: %q", row)
+	}
+	if got := strings.Count(row, "—"); got != 2 {
+		t.Errorf("indeterminate checking row should show dashes, got %d: %q", got, row)
+	}
+
+	// Merge/verify phases report processed bytes and now show speed and ETA.
+	for _, stage := range []string{"merge", "verify"} {
+		st := &fileState{
+			path:         "stage.bin",
+			total:        1000,
+			bytes:        1000,
+			status:       "downloading",
+			stage:        stage,
+			stageBytes:   500,
+			stageSamples: []speedPoint{{t: time.Now().Add(-2 * time.Second), bytes: 100}},
+		}
+		row = renderFileRow(st, lay, lr)
+		if !strings.Contains(row, "B/s") {
+			t.Errorf("%s row should show processing speed: %q", stage, row)
+		}
+		if !strings.Contains(row, "00:02") {
+			t.Errorf("%s row should show ETA: %q", stage, row)
+		}
 	}
 }
 
