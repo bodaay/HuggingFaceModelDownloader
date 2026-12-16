@@ -61,10 +61,9 @@ type LiveRenderer struct {
 	// per-file state
 	files map[string]*fileState
 
-	// overall rolling speed (EMA smoothed)
-	lastTotalBytes int64
-	lastTick       time.Time
-	smoothedSpeed  float64 // EMA smoothed overall speed
+	// overall sliding-window transfer speed
+	overallSamples []speedPoint
+	overallSpeed   float64
 }
 
 type fileState struct {
@@ -79,30 +78,54 @@ type fileState struct {
 	stage      string
 	stageBytes int64
 
-	// rolling speed (EMA smoothed)
-	lastBytes     int64
-	lastTime      time.Time
-	smoothedSpeed float64 // EMA smoothed per-file speed
+	// sliding-window speed samples/rates for downloads and local hash checks
+	dlSamples  []speedPoint
+	dlSpeed    float64
+	chkSamples []speedPoint
+	chkSpeed   float64
 
 	// metrics
 	started  time.Time // when the file entered active processing (check/download)
 	finished time.Time // when the file completed, was skipped, or failed
-
-	// hashing speed while checking an existing local file
-	checkLastBytes int64
-	checkLastTime  time.Time
-	checkSpeed     float64
 }
 
-// EMA smoothing factor (0.1 = very smooth, 0.5 = responsive)
-const speedSmoothingFactor = 0.3
+// speedWindow is how far back the speed averages look. A multi-second window
+// smooths out the bursty arrivals of parallel HTTP requests, giving a stable
+// and more representative transfer rate than a per-tick delta.
+const speedWindow = 3 * time.Second
 
-func smoothSpeed(current, previous float64) float64 {
-	if previous == 0 {
-		return current
+type speedPoint struct {
+	t     time.Time
+	bytes int64
+}
+
+// recordSpeed appends a byte-count sample and returns the average rate over
+// the last window, along with the trimmed sample history.
+func recordSpeed(samples []speedPoint, now time.Time, bytes int64, window time.Duration) ([]speedPoint, float64) {
+	samples = append(samples, speedPoint{t: now, bytes: bytes})
+	cutoff := now.Add(-window)
+	drop := 0
+	for drop+1 < len(samples) && samples[drop+1].t.Before(cutoff) {
+		drop++
 	}
-	// Exponential moving average
-	return speedSmoothingFactor*current + (1-speedSmoothingFactor)*previous
+	if drop > 0 {
+		copy(samples, samples[drop:])
+		samples = samples[:len(samples)-drop]
+	}
+	if len(samples) < 2 {
+		return samples, 0
+	}
+	first := samples[0]
+	last := samples[len(samples)-1]
+	dt := last.t.Sub(first.t).Seconds()
+	if dt < 0.25 {
+		return samples, 0
+	}
+	delta := last.bytes - first.bytes
+	if delta <= 0 {
+		return samples, 0
+	}
+	return samples, float64(delta) / dt
 }
 
 // NewLiveRenderer creates a new live TUI renderer.
@@ -255,6 +278,10 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		fs.status = "downloading"
 		fs.stage = ""
 		fs.stageBytes = 0
+		fs.chkSamples = nil
+		fs.chkSpeed = 0
+		fs.dlSamples = nil
+		fs.dlSpeed = 0
 		if fs.started.IsZero() {
 			fs.started = time.Now()
 		}
@@ -270,10 +297,6 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 			fs.bytes = ev.Downloaded
 		} else if ev.Bytes > 0 {
 			fs.bytes = ev.Bytes
-		}
-		if fs.lastTime.IsZero() {
-			fs.lastTime = time.Now()
-			fs.lastBytes = fs.bytes
 		}
 		// Clear a retry marker only once bytes move again: the multipart
 		// ticker keeps reporting unchanged totals while a part retries.
@@ -304,6 +327,10 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		if fs.started.IsZero() {
 			fs.started = fs.finished
 		}
+		fs.dlSamples = nil
+		fs.dlSpeed = 0
+		fs.chkSamples = nil
+		fs.chkSpeed = 0
 	case "retry":
 		fs := lr.ensure(ev.Path)
 		fs.stage = "retry"
@@ -318,6 +345,10 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		fs.status = "error"
 		fs.err = ev.Message
 		fs.finished = time.Now()
+		fs.dlSamples = nil
+		fs.dlSpeed = 0
+		fs.chkSamples = nil
+		fs.chkSpeed = 0
 	case "warning":
 		lr.warnings = append(lr.warnings, ev.Message)
 	case "done":
@@ -446,24 +477,9 @@ func (lr *LiveRenderer) render() {
 		queued = 0
 	}
 
-	// overall speed (EMA smoothed)
-	now := time.Now()
-	if !lr.lastTick.IsZero() && now.After(lr.lastTick) {
-		deltaB := speedBytes - lr.lastTotalBytes
-		deltaT := now.Sub(lr.lastTick).Seconds()
-		if deltaT > 0.05 { // Only update if enough time passed (50ms min)
-			instantSpeed := float64(deltaB) / deltaT
-			if instantSpeed >= 0 { // Ignore negative deltas (can happen with rounding)
-				lr.smoothedSpeed = smoothSpeed(instantSpeed, lr.smoothedSpeed)
-			}
-			lr.lastTick = now
-			lr.lastTotalBytes = speedBytes
-		}
-	} else if lr.lastTick.IsZero() {
-		lr.lastTick = now
-		lr.lastTotalBytes = speedBytes
-	}
-	speed := lr.smoothedSpeed
+	// overall speed: sliding-window average over the last few seconds
+	lr.overallSamples, lr.overallSpeed = recordSpeed(lr.overallSamples, time.Now(), speedBytes, speedWindow)
+	speed := lr.overallSpeed
 
 	// overall ETA
 	var etaStr string
@@ -663,7 +679,7 @@ type rowLayout struct {
 func computeRowLayout(w int) rowLayout {
 	const (
 		statusW = 13 // widest status: "▶ downloading"
-		speedW  = 12 // widest speed: "1023.9 KiB/s"
+		speedW  = 13 // widest speed: "1023.99 KiB/s"
 		etaW    = 9
 	)
 	remain := w - (statusW + speedW + etaW + 8)
@@ -714,8 +730,8 @@ func renderFileRow(fs *fileState, lay rowLayout, lr *LiveRenderer) string {
 	name := ellipsizeMiddle(fs.path, lay.fileW)
 
 	// Progress column: fixed-width bar + padded text. The widest progress
-	// text is " 1023.9 KiB/1023.9 KiB 100%" (27 columns).
-	textW := 27
+	// text is " 1023.99 KiB/1023.99 KiB 100%" (29 columns).
+	textW := 29
 	if textW > lay.progressW-3 {
 		textW = lay.progressW - 3
 	}
@@ -784,23 +800,10 @@ func renderFileRow(fs *fileState, lay rowLayout, lr *LiveRenderer) string {
 		// Show hashing throughput when the check reports byte progress;
 		// otherwise there is no speed to display (never a download speed).
 		if checkingProgress {
-			if !fs.checkLastTime.IsZero() {
-				dt := now.Sub(fs.checkLastTime).Seconds()
-				if dt > 0.05 {
-					delta := fs.stageBytes - fs.checkLastBytes
-					if delta >= 0 {
-						fs.checkSpeed = smoothSpeed(float64(delta)/dt, fs.checkSpeed)
-					}
-					fs.checkLastTime = now
-					fs.checkLastBytes = fs.stageBytes
-				}
-			} else {
-				fs.checkLastTime = now
-				fs.checkLastBytes = fs.stageBytes
-			}
+			fs.chkSamples, fs.chkSpeed = recordSpeed(fs.chkSamples, now, fs.stageBytes, speedWindow)
 		}
-		if fs.checkSpeed > 0 {
-			speedTxt = fit(humanBytes(int64(fs.checkSpeed))+"/s", lay.speedW)
+		if fs.chkSpeed > 0 {
+			speedTxt = fit(humanBytes(int64(fs.chkSpeed))+"/s", lay.speedW)
 		} else {
 			speedTxt = fit("—", lay.speedW)
 		}
@@ -811,23 +814,9 @@ func renderFileRow(fs *fileState, lay rowLayout, lr *LiveRenderer) string {
 		speedTxt = fit("—", lay.speedW)
 		etaTxt = fit("—", lay.etaW)
 	default:
-		// downloading: per-file speed (EMA smoothed)
-		if !fs.lastTime.IsZero() {
-			dt := now.Sub(fs.lastTime).Seconds()
-			if dt > 0.05 { // Only update if enough time passed (50ms min)
-				delta := fs.bytes - fs.lastBytes
-				instantSpeed := float64(delta) / dt
-				if instantSpeed >= 0 {
-					fs.smoothedSpeed = smoothSpeed(instantSpeed, fs.smoothedSpeed)
-				}
-				fs.lastTime = now
-				fs.lastBytes = fs.bytes
-			}
-		} else {
-			fs.lastTime = now
-			fs.lastBytes = fs.bytes
-		}
-		speed := fs.smoothedSpeed
+		// downloading: sliding-window average speed
+		fs.dlSamples, fs.dlSpeed = recordSpeed(fs.dlSamples, now, fs.bytes, speedWindow)
+		speed := fs.dlSpeed
 		speedTxt = fit(humanBytes(int64(speed))+"/s", lay.speedW)
 		eta := "—"
 		if stagePhase {
@@ -938,7 +927,7 @@ func humanBytes(n int64) string {
 		div *= unit
 		exp++
 	}
-	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+	return fmt.Sprintf("%.2f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 func fmtDuration(d time.Duration) string {

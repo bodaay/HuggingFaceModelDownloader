@@ -5,6 +5,7 @@ package tui
 
 import (
 	"io"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -275,13 +276,12 @@ func TestLiveRendererColumnLayout(t *testing.T) {
 	lay := computeRowLayout(lw)
 	now := time.Now()
 	down := &fileState{
-		path:          "Mix-256G/DeepSeek-V4.1-Flash-1214-abliterated-Mix-256G-00002-of-00007.gguf",
-		total:         100 << 30,
-		bytes:         1 << 30,
-		status:        "downloading",
-		lastTime:      now,
-		lastBytes:     1 << 30,
-		smoothedSpeed: 32.5 * 1024,
+		path:   "Mix-256G/DeepSeek-V4.1-Flash-1214-abliterated-Mix-256G-00002-of-00007.gguf",
+		total:  100 << 30,
+		bytes:  1 << 30,
+		status: "downloading",
+		// Two seconds ago it had 65 KiB less -> ~32.5 KiB/s over the window.
+		dlSamples: []speedPoint{{t: now.Add(-2 * time.Second), bytes: (1 << 30) - 65*1024}},
 	}
 	skip := &fileState{path: ".gitattributes", total: 3072, bytes: 3072, status: "skip"}
 	widest := &fileState{path: "max.bin", total: 1023*1024 + 900, bytes: 1023*1024 + 900, status: "skip"}
@@ -299,15 +299,15 @@ func TestLiveRendererColumnLayout(t *testing.T) {
 
 	// Values must not be clipped at realistic terminal widths.
 	downRow := renderFileRow(down, lay, lr)
-	for _, want := range []string{"1.0 GiB/100.0 GiB", "32.5 KiB/s"} {
+	for _, want := range []string{"1.00 GiB/100.00 GiB", "KiB/s"} {
 		if !strings.Contains(downRow, want) {
 			t.Errorf("downloading row missing %q: %q", want, downRow)
 		}
 	}
-	if row := renderFileRow(skip, lay, lr); !strings.Contains(row, "3.0 KiB/3.0 KiB 100%") {
+	if row := renderFileRow(skip, lay, lr); !strings.Contains(row, "3.00 KiB/3.00 KiB 100%") {
 		t.Errorf("skip row progress clipped: %q", row)
 	}
-	if row := renderFileRow(widest, lay, lr); !strings.Contains(row, "1023.9 KiB/1023.9 KiB 100%") {
+	if row := renderFileRow(widest, lay, lr); !strings.Contains(row, "1023.88 KiB/1023.88 KiB 100%") {
 		t.Errorf("widest progress text clipped: %q", row)
 	}
 
@@ -339,12 +339,11 @@ func TestLiveRendererSpeedDisplayByStatus(t *testing.T) {
 
 	// Checking with hashing progress shows hashing throughput.
 	check := &fileState{
-		path:           "b.bin",
-		total:          100,
-		status:         "checking",
-		stageBytes:     50,
-		checkLastBytes: 0,
-		checkLastTime:  time.Now().Add(-time.Second),
+		path:       "b.bin",
+		total:      100,
+		status:     "checking",
+		stageBytes: 50,
+		chkSamples: []speedPoint{{t: time.Now().Add(-2 * time.Second), bytes: 0}},
 	}
 	row = renderFileRow(check, lay, lr)
 	if !strings.Contains(row, "B/s") {
@@ -356,6 +355,47 @@ func TestLiveRendererSpeedDisplayByStatus(t *testing.T) {
 	row = renderFileRow(checkNoProgress, lay, lr)
 	if strings.Contains(row, "B/s") {
 		t.Errorf("indeterminate checking row should not show a speed: %q", row)
+	}
+}
+
+func TestHumanBytesTwoDecimals(t *testing.T) {
+	cases := map[int64]string{
+		512:                "512 B",
+		33280:              "32.50 KiB",
+		1024 * 1024:        "1.00 MiB",
+		1024 * 1024 * 1024: "1.00 GiB",
+	}
+	for n, want := range cases {
+		if got := humanBytes(n); got != want {
+			t.Errorf("humanBytes(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
+func TestRecordSpeedWindowIsStable(t *testing.T) {
+	base := time.Unix(1000, 0)
+	var samples []speedPoint
+	var rate float64
+	// Steady ~1 MiB/s sampled every 100ms for 5 seconds.
+	for i := 0; i <= 50; i++ {
+		now := base.Add(time.Duration(i) * 100 * time.Millisecond)
+		samples, rate = recordSpeed(samples, now, int64(i)*100*1024, speedWindow)
+	}
+	if math.Abs(rate-1024*1024) > 1024*1024*0.05 {
+		t.Fatalf("steady rate = %.0f B/s, want ~1 MiB/s", rate)
+	}
+
+	// A one-tick 2 MiB burst is spread over the window instead of spiking.
+	burstBytes := int64(51)*100*1024 + 2*1024*1024
+	samples, rate = recordSpeed(samples, base.Add(5100*time.Millisecond), burstBytes, speedWindow)
+	if rate < 1200*1024 || rate > 2400*1024 {
+		t.Errorf("burst rate = %.0f B/s, want smoothed in 1.2-2.4 MiB/s", rate)
+	}
+
+	// Stalled for longer than the window -> speed decays to 0.
+	samples, rate = recordSpeed(samples, base.Add(9*time.Second), burstBytes, speedWindow)
+	if rate != 0 {
+		t.Errorf("stalled rate = %.0f B/s, want 0", rate)
 	}
 }
 
