@@ -7,11 +7,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -352,5 +354,257 @@ func TestCopyRepoCache_PreservesHardlinks(t *testing.T) {
 	}
 	if !shared {
 		t.Error("mirrored snapshot entry is a separate copy of its blob")
+	}
+}
+
+// Files must announce a local check before the skip/download decision so
+// progress UIs can show a "checking" state.
+func TestDownload_EmitsFileCheckBeforeSkip(t *testing.T) {
+	hub := &fakeHub{
+		commit:        "0123456789abcdef0123456789abcdef01234567",
+		files:         map[string][]byte{"model.gguf": testPayload(2048)},
+		treeAcceptSHA: true,
+		fileAcceptSHA: true,
+	}
+	srv := httptest.NewServer(hub)
+	t.Cleanup(srv.Close)
+
+	cfg := Settings{Endpoint: srv.URL, CacheDir: t.TempDir(), Retries: 1}
+	if err := Download(context.Background(), Job{Repo: "o/r"}, cfg, nil); err != nil {
+		t.Fatalf("first Download: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []ProgressEvent
+	progress := func(ev ProgressEvent) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+	if err := Download(context.Background(), Job{Repo: "o/r"}, cfg, progress); err != nil {
+		t.Fatalf("second Download: %v", err)
+	}
+
+	checkIdx, skipIdx, startIdx := -1, -1, -1
+	for i, ev := range events {
+		if ev.Path != "model.gguf" {
+			continue
+		}
+		switch ev.Event {
+		case "file_check":
+			checkIdx = i
+		case "file_start":
+			startIdx = i
+		case "file_done":
+			if strings.Contains(ev.Message, "skip") {
+				skipIdx = i
+			}
+		}
+	}
+	switch {
+	case checkIdx < 0:
+		t.Fatalf("no file_check event emitted; events: %+v", events)
+	case skipIdx < 0:
+		t.Fatalf("no skip file_done event emitted; events: %+v", events)
+	case startIdx >= 0:
+		t.Errorf("skipped file unexpectedly emitted file_start")
+	case checkIdx > skipIdx:
+		t.Errorf("file_check (%d) emitted after skip file_done (%d)", checkIdx, skipIdx)
+	}
+}
+
+// A file that fails must emit an error event carrying its path so UIs can
+// mark that row as failed immediately.
+func TestDownload_EmitsPerFileErrorEvent(t *testing.T) {
+	hub := &fakeHub{
+		commit:        "0123456789abcdef0123456789abcdef01234567",
+		files:         map[string][]byte{"bad.bin": testPayload(2048)},
+		treeAcceptSHA: true,
+		fileAcceptSHA: true,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/o/r/resolve/") {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		hub.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	var mu sync.Mutex
+	var events []ProgressEvent
+	progress := func(ev ProgressEvent) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+	cfg := Settings{Endpoint: srv.URL, CacheDir: t.TempDir(), Retries: 0}
+	if err := Download(context.Background(), Job{Repo: "o/r"}, cfg, progress); err == nil {
+		t.Fatal("Download succeeded, want failure")
+	}
+
+	var errorEvents []ProgressEvent
+	for _, ev := range events {
+		if ev.Event == "error" {
+			errorEvents = append(errorEvents, ev)
+		}
+	}
+	if len(errorEvents) != 1 {
+		t.Fatalf("error events = %d, want 1: %+v", len(errorEvents), errorEvents)
+	}
+	ev := errorEvents[0]
+	if ev.Path != "bad.bin" {
+		t.Errorf("error event Path = %q, want bad.bin", ev.Path)
+	}
+	if !strings.Contains(ev.Message, "500") {
+		t.Errorf("error event Message = %q, want HTTP 500 details", ev.Message)
+	}
+}
+
+// In flat/legacy mode, hashing an existing local file during the skip check
+// reports check progress before deciding to skip.
+func TestDownload_EmitsFileCheckProgressDuringLocalSkip(t *testing.T) {
+	data := testPayload(4096)
+	hub := &fakeHub{
+		commit:        "0123456789abcdef0123456789abcdef01234567",
+		files:         map[string][]byte{"model.gguf": data},
+		treeAcceptSHA: true,
+		fileAcceptSHA: true,
+	}
+	srv := httptest.NewServer(hub)
+	t.Cleanup(srv.Close)
+
+	cfg := Settings{Endpoint: srv.URL, OutputDir: t.TempDir(), Retries: 0}
+	if err := Download(context.Background(), Job{Repo: "o/r"}, cfg, nil); err != nil {
+		t.Fatalf("first Download: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []ProgressEvent
+	progress := func(ev ProgressEvent) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+	if err := Download(context.Background(), Job{Repo: "o/r"}, cfg, progress); err != nil {
+		t.Fatalf("second Download: %v", err)
+	}
+
+	progressIdx, skipIdx := -1, -1
+	for i, ev := range events {
+		if ev.Path != "model.gguf" {
+			continue
+		}
+		switch ev.Event {
+		case "file_check":
+			if ev.Downloaded == int64(len(data)) {
+				progressIdx = i
+			}
+		case "file_done":
+			if strings.Contains(ev.Message, "skip") {
+				skipIdx = i
+			}
+		}
+	}
+	if progressIdx < 0 {
+		t.Fatalf("no file_check progress event with %d hashed bytes; events: %+v", len(data), events)
+	}
+	if skipIdx < 0 {
+		t.Fatalf("no skip file_done event; events: %+v", events)
+	}
+	if progressIdx > skipIdx {
+		t.Errorf("file_check progress (%d) after skip file_done (%d)", progressIdx, skipIdx)
+	}
+}
+
+func TestCopyFileStreamCtxCanceled(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "src.bin")
+	if err := os.WriteFile(src, testPayload(1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "dst.bin")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := CopyFileStreamCtx(ctx, src, dst)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("CopyFileStreamCtx err = %v, want context.Canceled", err)
+	}
+	if _, statErr := os.Stat(dst); !os.IsNotExist(statErr) {
+		t.Error("destination should not exist after a canceled copy")
+	}
+}
+
+// When the plan already carries the file size, multipart downloads must not
+// send a preflight HEAD: a flaky connection there used to fail the file with
+// no retry even though the range requests themselves would have worked.
+func TestDownload_MultipartSkipsHeadWhenSizeKnown(t *testing.T) {
+	data := testPayload(4096)
+	hub := &fakeHub{
+		commit:        "0123456789abcdef0123456789abcdef01234567",
+		files:         map[string][]byte{"model.gguf": data},
+		treeAcceptSHA: true,
+		fileAcceptSHA: true,
+	}
+	var heads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			heads.Add(1)
+		}
+		hub.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := Settings{
+		Endpoint:           srv.URL,
+		OutputDir:          t.TempDir(),
+		Retries:            0,
+		MultipartThreshold: "1024",
+		Concurrency:        4,
+	}
+	// Pin the revision so the planner doesn't do its own resolve probe.
+	job := Job{Repo: "o/r", Revision: hub.commit}
+	if err := Download(context.Background(), job, cfg, nil); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if got := heads.Load(); got != 0 {
+		t.Errorf("multipart sent %d HEAD requests with known size, want 0", got)
+	}
+	got, err := os.ReadFile(filepath.Join(cfg.OutputDir, "o", "r", "model.gguf"))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("downloaded file mismatch: err=%v len=%d", err, len(got))
+	}
+}
+
+// User cancellation is an abort, not per-file failures: no per-file error
+// events should be emitted when the parent context is canceled.
+func TestDownload_CancelDoesNotEmitPerFileErrors(t *testing.T) {
+	hub := &fakeHub{
+		commit:        "0123456789abcdef0123456789abcdef01234567",
+		files:         map[string][]byte{"model.gguf": testPayload(2048)},
+		treeAcceptSHA: true,
+		fileAcceptSHA: true,
+		fileDelay:     300 * time.Millisecond,
+	}
+	srv := httptest.NewServer(hub)
+	t.Cleanup(srv.Close)
+
+	var mu sync.Mutex
+	var events []ProgressEvent
+	progress := func(ev ProgressEvent) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	cfg := Settings{Endpoint: srv.URL, OutputDir: t.TempDir(), Retries: 0}
+	err := Download(ctx, Job{Repo: "o/r"}, cfg, progress)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Download err = %v, want context.DeadlineExceeded", err)
+	}
+	for _, ev := range events {
+		if ev.Event == "error" {
+			t.Errorf("cancel emitted per-file error event: %+v", ev)
+		}
 	}
 }

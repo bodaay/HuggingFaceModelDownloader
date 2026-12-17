@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/term"
 
 	"github.com/bodaay/HuggingFaceModelDownloader/pkg/hfdownloader"
@@ -26,14 +27,32 @@ type LiveRenderer struct {
 	job hfdownloader.Job
 	cfg hfdownloader.Settings
 
-	mu       sync.Mutex
-	start    time.Time
-	events   chan hfdownloader.ProgressEvent
-	done     chan struct{}
-	stopped  bool
-	hideCur  bool
-	supports bool // ANSI + interactive
-	noColor  bool
+	mu        sync.Mutex
+	start     time.Time
+	events    chan hfdownloader.ProgressEvent
+	done      chan struct{}
+	loopDone  chan struct{}
+	stopped   bool
+	hideCur   bool
+	altScreen bool // using the alternate screen buffer (full-window view)
+	supports  bool // ANSI + interactive
+	noColor   bool
+
+	restoreConsole func() // restores the Windows console mode, if changed
+
+	// previous frame, used to repaint only changed rows
+	lastLines []string
+	lastWidth int
+
+	// frame counter driving indeterminate progress animations
+	animFrame int
+
+	// final results shown after leaving the alternate screen
+	doneMsg  string
+	warnings []string
+
+	// phases already logged in plain (non-interactive) mode
+	plainSeen map[string]struct{}
 
 	// aggregate
 	totalFiles int
@@ -42,17 +61,16 @@ type LiveRenderer struct {
 	// per-file state
 	files map[string]*fileState
 
-	// overall rolling speed (EMA smoothed)
-	lastTotalBytes int64
-	lastTick       time.Time
-	smoothedSpeed  float64 // EMA smoothed overall speed
+	// overall sliding-window transfer speed
+	overallSamples []speedPoint
+	overallSpeed   float64
 }
 
 type fileState struct {
 	path   string
 	total  int64
 	bytes  int64
-	status string // "queued","downloading","done","skip","error"
+	status string // "queued","checking","downloading","done","skip","error"
 	err    string
 
 	// stage is a sub-state of "downloading" once bytes stop flowing:
@@ -60,43 +78,85 @@ type fileState struct {
 	stage      string
 	stageBytes int64
 
-	// rolling speed (EMA smoothed)
-	lastBytes     int64
-	lastTime      time.Time
-	smoothedSpeed float64 // EMA smoothed per-file speed
+	// sliding-window speed samples/rates for downloads and stage work
+	// (checking, assembling/merging, verifying)
+	dlSamples    []speedPoint
+	dlSpeed      float64
+	stageSamples []speedPoint
+	stageSpeed   float64
 
 	// metrics
-	started time.Time
+	started  time.Time // when the file entered active processing (check/download)
+	finished time.Time // when the file completed, was skipped, or failed
 }
 
-// EMA smoothing factor (0.1 = very smooth, 0.5 = responsive)
-const speedSmoothingFactor = 0.3
+// speedWindow is how far back the speed averages look. A multi-second window
+// smooths out the bursty arrivals of parallel HTTP requests, giving a stable
+// and more representative transfer rate than a per-tick delta.
+const speedWindow = 3 * time.Second
 
-func smoothSpeed(current, previous float64) float64 {
-	if previous == 0 {
-		return current
+type speedPoint struct {
+	t     time.Time
+	bytes int64
+}
+
+// recordSpeed appends a byte-count sample and returns the average rate over
+// the last window, along with the trimmed sample history.
+func recordSpeed(samples []speedPoint, now time.Time, bytes int64, window time.Duration) ([]speedPoint, float64) {
+	samples = append(samples, speedPoint{t: now, bytes: bytes})
+	cutoff := now.Add(-window)
+	drop := 0
+	for drop+1 < len(samples) && samples[drop+1].t.Before(cutoff) {
+		drop++
 	}
-	// Exponential moving average
-	return speedSmoothingFactor*current + (1-speedSmoothingFactor)*previous
+	if drop > 0 {
+		copy(samples, samples[drop:])
+		samples = samples[:len(samples)-drop]
+	}
+	if len(samples) < 2 {
+		return samples, 0
+	}
+	first := samples[0]
+	last := samples[len(samples)-1]
+	dt := last.t.Sub(first.t).Seconds()
+	if dt < 0.25 {
+		return samples, 0
+	}
+	delta := last.bytes - first.bytes
+	if delta <= 0 {
+		return samples, 0
+	}
+	return samples, float64(delta) / dt
 }
 
 // NewLiveRenderer creates a new live TUI renderer.
 func NewLiveRenderer(job hfdownloader.Job, cfg hfdownloader.Settings) *LiveRenderer {
 	lr := &LiveRenderer{
-		job:     job,
-		cfg:     cfg,
-		start:   time.Now(),
-		events:  make(chan hfdownloader.ProgressEvent, 2048),
-		done:    make(chan struct{}),
-		files:   map[string]*fileState{},
-		noColor: os.Getenv("NO_COLOR") != "",
+		job:      job,
+		cfg:      cfg,
+		start:    time.Now(),
+		events:   make(chan hfdownloader.ProgressEvent, 2048),
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
+		files:    map[string]*fileState{},
+		noColor:  os.Getenv("NO_COLOR") != "",
 	}
-	// Detect interactive + ANSI support
-	lr.supports = isInteractive() && ansiOkay()
-	if lr.supports && !lr.noColor {
-		// Hide cursor
-		fmt.Fprint(os.Stdout, "\x1b[?25l")
+	// Detect interactive + ANSI support. On Windows this also switches the
+	// console into VT mode so the escape sequences issued below are
+	// interpreted instead of being echoed as literal text.
+	if isInteractive() && ansiOkay() {
+		if restore, ok := enableVirtualTerminal(); ok {
+			lr.supports = true
+			lr.restoreConsole = restore
+		}
+	}
+	if lr.supports {
+		// Take over the whole terminal with the alternate screen buffer so the
+		// progress table updates in place, stays put at the top of the window,
+		// and leaves the user's scrollback untouched on exit.
+		lr.altScreen = true
 		lr.hideCur = true
+		fmt.Fprint(os.Stdout, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
 	}
 	go lr.loop()
 	return lr
@@ -112,13 +172,21 @@ func (lr *LiveRenderer) Close() {
 	lr.stopped = true
 	close(lr.done)
 	lr.mu.Unlock()
-	// Wait a tick
-	time.Sleep(60 * time.Millisecond)
-	if lr.hideCur {
-		fmt.Fprint(os.Stdout, "\x1b[?25h") // show cursor
+
+	// Wait for the render loop to exit so no frame races with the restore.
+	<-lr.loopDone
+
+	if lr.altScreen {
+		// Leave the alternate screen and show the cursor again; the normal
+		// screen content (scrollback) is untouched.
+		fmt.Fprint(os.Stdout, "\x1b[?25h\x1b[?1049l")
+		lr.printFinalSummary()
+	} else if lr.hideCur {
+		fmt.Fprint(os.Stdout, "\x1b[?25h")
 	}
-	// Final newline to separate from prompt
-	fmt.Fprintln(os.Stdout)
+	if lr.restoreConsole != nil {
+		lr.restoreConsole()
+	}
 }
 
 // Handler returns a ProgressFunc that feeds events to the renderer.
@@ -144,17 +212,33 @@ func (lr *LiveRenderer) Handler() hfdownloader.ProgressFunc {
 }
 
 func (lr *LiveRenderer) loop() {
-	ticker := time.NewTicker(150 * time.Millisecond)
+	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-lr.done:
-			lr.render(true)
+			lr.drainEvents()
+			close(lr.loopDone)
 			return
 		case ev := <-lr.events:
 			lr.apply(ev)
 		case <-ticker.C:
-			lr.render(false)
+			if lr.supports {
+				lr.render()
+			}
+		}
+	}
+}
+
+// drainEvents applies every event still queued so the final summary reflects
+// the last progress updates emitted before the downloader returned.
+func (lr *LiveRenderer) drainEvents() {
+	for {
+		select {
+		case ev := <-lr.events:
+			lr.apply(ev)
+		default:
+			return
 		}
 	}
 }
@@ -163,6 +247,10 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 	lr.mu.Lock()
 	defer lr.mu.Unlock()
 
+	if !lr.supports {
+		lr.logPlain(ev)
+	}
+
 	switch ev.Event {
 	case "plan_item":
 		fs := lr.ensure(ev.Path)
@@ -170,10 +258,35 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		fs.status = "queued"
 		lr.totalFiles++
 		lr.totalBytes += ev.Total
+	case "file_check":
+		// Local skip check in progress; the file is either skipped or moves
+		// on to file_start once the check returns. Downloaded carries bytes
+		// hashed so far when the check is computing a local file hash.
+		fs := lr.ensure(ev.Path)
+		if fs.status != "checking" {
+			fs.stageSamples = nil
+			fs.stageSpeed = 0
+		}
+		if ev.Total > 0 {
+			fs.total = ev.Total
+		}
+		if ev.Downloaded > 0 {
+			fs.stageBytes = ev.Downloaded
+		}
+		fs.status = "checking"
+		if fs.started.IsZero() {
+			fs.started = time.Now()
+		}
 	case "file_start":
 		fs := lr.ensure(ev.Path)
 		fs.total = ev.Total
 		fs.status = "downloading"
+		fs.stage = ""
+		fs.stageBytes = 0
+		fs.stageSamples = nil
+		fs.stageSpeed = 0
+		fs.dlSamples = nil
+		fs.dlSpeed = 0
 		if fs.started.IsZero() {
 			fs.started = time.Now()
 		}
@@ -190,10 +303,6 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		} else if ev.Bytes > 0 {
 			fs.bytes = ev.Bytes
 		}
-		if fs.lastTime.IsZero() {
-			fs.lastTime = time.Now()
-			fs.lastBytes = fs.bytes
-		}
 		// Clear a retry marker only once bytes move again: the multipart
 		// ticker keeps reporting unchanged totals while a part retries.
 		if fs.stage == "retry" && fs.bytes > prevBytes {
@@ -201,10 +310,16 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		}
 	case "file_assemble", "file_verify":
 		fs := lr.ensure(ev.Path)
-		fs.stage = "merge"
+		newStage := "merge"
 		if ev.Event == "file_verify" {
-			fs.stage = "verify"
+			newStage = "verify"
 		}
+		if fs.stage != newStage {
+			// New stage phase: measure its throughput from a clean sample set.
+			fs.stageSamples = nil
+			fs.stageSpeed = 0
+		}
+		fs.stage = newStage
 		fs.stageBytes = ev.Downloaded
 	case "file_done":
 		fs := lr.ensure(ev.Path)
@@ -215,15 +330,91 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 			fs.status = "done"
 		}
 		fs.bytes = fs.total
+		fs.finished = time.Now()
+		// Skipped files never get a file_start event (and older callers may
+		// not emit file_check), so give them a start timestamp too; otherwise
+		// every skipped file shares the zero time and would sort in arbitrary
+		// map order from frame to frame.
+		if fs.started.IsZero() {
+			fs.started = fs.finished
+		}
+		fs.dlSamples = nil
+		fs.dlSpeed = 0
+		fs.stageSamples = nil
+		fs.stageSpeed = 0
 	case "retry":
 		fs := lr.ensure(ev.Path)
 		fs.stage = "retry"
 	case "error":
+		if ev.Path == "" {
+			// Process-level error without a file context: keep it out of the
+			// file table so it doesn't create a blank row; the CLI prints the
+			// returned error after the renderer closes.
+			break
+		}
 		fs := lr.ensure(ev.Path)
 		fs.status = "error"
 		fs.err = ev.Message
+		fs.finished = time.Now()
+		fs.dlSamples = nil
+		fs.dlSpeed = 0
+		fs.stageSamples = nil
+		fs.stageSpeed = 0
+	case "warning":
+		lr.warnings = append(lr.warnings, ev.Message)
 	case "done":
-		// mark all as done if any left
+		lr.doneMsg = ev.Message
+	}
+}
+
+// logPlain emits line-oriented progress for non-interactive output (pipes,
+// redirected files, terminals without ANSI support). Only state transitions
+// are printed, so the output never scrolls like a periodic full redraw would.
+func (lr *LiveRenderer) logPlain(ev hfdownloader.ProgressEvent) {
+	switch ev.Event {
+	case "scan_start":
+		rev := lr.job.Revision
+		if rev == "" {
+			rev = "main"
+		}
+		fmt.Printf("Scanning %s@%s ...\n", lr.job.Repo, rev)
+	case "file_start":
+		fmt.Printf("downloading: %s (%d bytes)\n", ev.Path, ev.Total)
+	case "file_assemble", "file_verify":
+		// Both are emitted repeatedly while parts are processed; announce
+		// each phase once per file.
+		if lr.plainSeen == nil {
+			lr.plainSeen = map[string]struct{}{}
+		}
+		key := ev.Event + "\x00" + ev.Path
+		if _, seen := lr.plainSeen[key]; !seen {
+			lr.plainSeen[key] = struct{}{}
+			verb := "assembling"
+			if ev.Event == "file_verify" {
+				verb = "verifying"
+			}
+			fmt.Printf("%s: %s\n", verb, ev.Path)
+		}
+	case "file_done":
+		if strings.HasPrefix(strings.ToLower(ev.Message), "skip") {
+			fmt.Printf("skip: %s %s\n", ev.Path, ev.Message)
+		} else {
+			fmt.Printf("done: %s\n", ev.Path)
+		}
+	case "retry":
+		fmt.Printf("retry %s (attempt %d): %s\n", ev.Path, ev.Attempt, ev.Message)
+	case "error":
+		if ev.Path != "" && !strings.Contains(ev.Message, ev.Path) {
+			fmt.Fprintf(os.Stderr, "error: %s: %s\n", ev.Path, ev.Message)
+		} else {
+			fmt.Fprintf(os.Stderr, "error: %s\n", ev.Message)
+		}
+	case "warning":
+		fmt.Fprintf(os.Stderr, "warning: %s\n", ev.Message)
+	case "done":
+		if ev.Message != "" {
+			fmt.Println(ev.Message)
+		}
 	}
 }
 
@@ -236,27 +427,33 @@ func (lr *LiveRenderer) ensure(path string) *fileState {
 	return fs
 }
 
-func (lr *LiveRenderer) render(final bool) {
+func (lr *LiveRenderer) render() {
 	lr.mu.Lock()
 	defer lr.mu.Unlock()
 
+	// Advance the animation clock used by indeterminate progress bars.
+	lr.animFrame++
+
 	// compute size
 	w, h := termSize()
-	minW := 70
-	if w < minW {
-		w = minW
+	if w < 2 {
+		w = 2
 	}
-	if h < 12 {
-		h = 12
+	if h < 8 {
+		h = 8
 	}
+	// Keep the last column unused so a full-width row never triggers an
+	// automatic line wrap, which would break the cursor-addressed layout.
+	lw := w - 1
 
 	// aggregate totals - compute from individual file states (more accurate)
 	var aggBytes int64
 	var aggTotal int64
+	var speedBytes int64
 	var active []*fileState
 	var doneCnt, skipCnt, errCnt int
 	for _, fs := range lr.files {
-		if fs.status == "downloading" {
+		if fs.status == "downloading" || fs.status == "checking" {
 			active = append(active, fs)
 		}
 		if fs.status == "done" {
@@ -275,6 +472,12 @@ func (lr *LiveRenderer) render(final bool) {
 		} else if fs.status == "done" || fs.status == "skip" {
 			aggBytes += fs.total
 		}
+		// Skipped files jump from 0 to their full size when they complete;
+		// exclude that from the speed sample so it doesn't show up as a fake
+		// burst of transfer speed.
+		if fs.status != "skip" {
+			speedBytes += fs.bytes
+		}
 	}
 	// Use computed total if we have files, otherwise fall back to plan_item total
 	if aggTotal > 0 {
@@ -285,24 +488,9 @@ func (lr *LiveRenderer) render(final bool) {
 		queued = 0
 	}
 
-	// overall speed (EMA smoothed)
-	now := time.Now()
-	if !lr.lastTick.IsZero() && now.After(lr.lastTick) {
-		deltaB := aggBytes - lr.lastTotalBytes
-		deltaT := now.Sub(lr.lastTick).Seconds()
-		if deltaT > 0.05 { // Only update if enough time passed (50ms min)
-			instantSpeed := float64(deltaB) / deltaT
-			if instantSpeed >= 0 { // Ignore negative deltas (can happen with rounding)
-				lr.smoothedSpeed = smoothSpeed(instantSpeed, lr.smoothedSpeed)
-			}
-			lr.lastTick = now
-			lr.lastTotalBytes = aggBytes
-		}
-	} else if lr.lastTick.IsZero() {
-		lr.lastTick = now
-		lr.lastTotalBytes = aggBytes
-	}
-	speed := lr.smoothedSpeed
+	// overall speed: sliding-window average over the last few seconds
+	lr.overallSamples, lr.overallSpeed = recordSpeed(lr.overallSamples, time.Now(), speedBytes, speedWindow)
+	speed := lr.overallSpeed
 
 	// overall ETA
 	var etaStr string
@@ -313,11 +501,8 @@ func (lr *LiveRenderer) render(final bool) {
 		etaStr = "—"
 	}
 
-	// Clear + render (ANSI) or plain
-	if lr.supports {
-		// Clear screen and go home
-		fmt.Fprint(os.Stdout, "\x1b[H\x1b[2J")
-	}
+	// Compose the frame in memory, then flush only changed rows.
+	lines := make([]string, 0, h)
 
 	// Header
 	rev := lr.job.Revision
@@ -325,10 +510,10 @@ func (lr *LiveRenderer) render(final bool) {
 		rev = "main"
 	}
 	jobline := fmt.Sprintf("Repo: %s   Rev: %s   Dataset: %v", lr.job.Repo, rev, lr.job.IsDataset)
-	fmt.Fprintln(os.Stdout, colorize(bold(jobline), "fg=cyan", lr))
+	lines = append(lines, colorize(lr.bold(jobline), "fg=cyan", lr))
 	cfgline := fmt.Sprintf("Out: %s   Conns: %d   MaxActive: %d   Verify: %s   Retries: %d   Threshold: %s",
 		lr.cfg.OutputDir, lr.cfg.Concurrency, lr.cfg.MaxActiveDownloads, lr.cfg.Verify, lr.cfg.Retries, lr.cfg.MultipartThreshold)
-	fmt.Fprintln(os.Stdout, dim(cfgline))
+	lines = append(lines, lr.dim(cfgline))
 
 	// Totals line with bar
 	prog := float64(0)
@@ -341,28 +526,36 @@ func (lr *LiveRenderer) render(final bool) {
 			prog = 1
 		}
 	}
-	bar := renderBar(int(float64(w)*0.4), prog, lr) // 40% of width
+	bar := renderBar(int(float64(lw)*0.4), prog, lr) // 40% of width
 	speedStr := humanBytes(int64(speed)) + "/s"
-	fmt.Fprintf(os.Stdout, "%s  %s  %s/%s  %s  ETA %s\n",
+	lines = append(lines, fmt.Sprintf("%s  %s  %s/%s  %s  ETA %s",
 		colorize(bar, "fg=green", lr),
 		percent(prog),
 		humanBytes(aggBytes), humanBytes(lr.totalBytes),
 		speedStr, etaStr,
-	)
+	))
 
 	// Table header
-	fmt.Fprintln(os.Stdout)
-	cols := []string{"Status", "File", "Progress", "Speed", "ETA"}
-	fmt.Fprintln(os.Stdout, headerRow(cols, w))
+	lines = append(lines, "")
+	lay := computeRowLayout(lw)
+	lines = append(lines, lr.headerRow(lay))
 
-	// Determine rows to show
-	maxRows := h - 8 // header+totals+footer allowance
-	if maxRows < 3 {
-		maxRows = 3
+	// Determine rows to show. Six lines are fixed (repo, config, totals,
+	// blank, table header, footer); keep one spare row at the bottom.
+	maxRows := h - 7
+	if maxRows < 1 {
+		maxRows = 1
 	}
 
-	// Sort active by bytes desc (more movement first)
-	sort.Slice(active, func(i, j int) bool { return active[i].bytes > active[j].bytes })
+	// Keep active rows in download start order so they never swap positions
+	// when one file's progress overtakes another. The path tie-break keeps
+	// the order deterministic if two files start at the same instant.
+	sort.Slice(active, func(i, j int) bool {
+		if !active[i].started.Equal(active[j].started) {
+			return active[i].started.Before(active[j].started)
+		}
+		return active[i].path < active[j].path
+	})
 
 	// Compose rows
 	shown := 0
@@ -371,7 +564,7 @@ func (lr *LiveRenderer) render(final bool) {
 			break
 		}
 		shown++
-		fmt.Fprintln(os.Stdout, renderFileRow(fs, w, lr))
+		lines = append(lines, renderFileRow(fs, lay, lr))
 	}
 
 	// If space remains, show recently finished or queued small set
@@ -382,45 +575,149 @@ func (lr *LiveRenderer) render(final bool) {
 				rest = append(rest, fs)
 			}
 		}
-		sort.Slice(rest, func(i, j int) bool { return rest[i].started.After(rest[j].started) })
+		// Most recently finished first; the path tie-break keeps the order
+		// stable when timestamps are equal (e.g. legacy entries).
+		sort.Slice(rest, func(i, j int) bool {
+			ti, tj := rest[i].finished, rest[j].finished
+			if ti.IsZero() {
+				ti = rest[i].started
+			}
+			if tj.IsZero() {
+				tj = rest[j].started
+			}
+			if !ti.Equal(tj) {
+				return ti.After(tj)
+			}
+			return rest[i].path < rest[j].path
+		})
 		for _, fs := range rest {
 			if shown >= maxRows {
 				break
 			}
-			fmt.Fprintln(os.Stdout, renderFileRow(fs, w, lr))
+			lines = append(lines, renderFileRow(fs, lay, lr))
 			shown++
 		}
 	}
 
 	// Footer hint
-	if lr.supports {
-		fmt.Fprintln(os.Stdout, dim(fmt.Sprintf("Press Ctrl+C to cancel • %s %s",
-			runtime.GOOS, runtime.GOARCH)))
+	lines = append(lines, lr.dim(fmt.Sprintf("Press Ctrl+C to cancel • %s %s",
+		runtime.GOOS, runtime.GOARCH)))
+
+	// Keep every row within the terminal width so nothing wraps and shifts
+	// the cursor-addressed layout.
+	for i, line := range lines {
+		lines[i] = ansi.Truncate(line, lw, "")
 	}
+	lr.flush(lines, lw)
 }
 
-func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
-	// column widths (adaptive)
-	statusW := 9
-	speedW := 10
-	etaW := 9
-	// remaining for filename + progress
-	remain := w - (statusW + speedW + etaW + 8) // gutters
+// flush writes only the rows that changed since the previous frame using
+// absolute cursor addressing and erase-to-end-of-line. The screen is never
+// cleared between frames, which is what keeps the live view flicker-free.
+func (lr *LiveRenderer) flush(lines []string, w int) {
+	var b strings.Builder
+	prev := lr.lastLines
+	full := prev == nil || lr.lastWidth != w
+	for i, line := range lines {
+		if !full && i < len(prev) && prev[i] == line {
+			continue
+		}
+		fmt.Fprintf(&b, "\x1b[%d;1H%s\x1b[K", i+1, line)
+	}
+	// Erase rows that were part of the previous frame but are gone now.
+	for i := len(lines); i < len(prev); i++ {
+		fmt.Fprintf(&b, "\x1b[%d;1H\x1b[K", i+1)
+	}
+	if b.Len() > 0 {
+		_, _ = os.Stdout.WriteString(b.String())
+	}
+	lr.lastLines = append(lr.lastLines[:0], lines...)
+	lr.lastWidth = w
+}
+
+// printFinalSummary writes the download outcome on the normal screen after the
+// alternate-screen progress view has been torn down.
+func (lr *LiveRenderer) printFinalSummary() {
+	lr.mu.Lock()
+	msg := lr.doneMsg
+	warnings := append([]string(nil), lr.warnings...)
+	var aggBytes, aggTotal int64
+	var doneCnt, skipCnt, errCnt int
+	for _, fs := range lr.files {
+		aggTotal += fs.total
+		if fs.bytes > 0 {
+			aggBytes += fs.bytes
+		} else if fs.status == "done" || fs.status == "skip" {
+			aggBytes += fs.total
+		}
+		switch fs.status {
+		case "done":
+			doneCnt++
+		case "skip":
+			skipCnt++
+		case "error":
+			errCnt++
+		}
+	}
+	lr.mu.Unlock()
+
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+	if msg != "" {
+		fmt.Println(msg)
+		return
+	}
+	// Interrupted or failed before the downloader reported completion.
+	prog := float64(0)
+	if aggTotal > 0 {
+		prog = float64(aggBytes) / float64(aggTotal)
+	}
+	fmt.Printf("stopped: %s/%s (%s), %d done, %d skipped, %d failed\n",
+		humanBytes(aggBytes), humanBytes(aggTotal), percent(prog), doneCnt, skipCnt, errCnt)
+}
+
+type rowLayout struct {
+	statusW   int
+	fileW     int
+	progressW int
+	speedW    int
+	etaW      int
+}
+
+// computeRowLayout derives fixed column widths so the header and every file
+// row line up and fit within w columns (including the four 2-space gutters).
+func computeRowLayout(w int) rowLayout {
+	const (
+		statusW = 13 // widest status: "▶ downloading"
+		speedW  = 13 // widest speed: "1023.99 KiB/s"
+		etaW    = 9
+	)
+	remain := w - (statusW + speedW + etaW + 8)
 	if remain < 20 {
 		remain = 20
 	}
-	// split for file/progress
-	fileW := int(float64(remain) * 0.50)
+	fileW := remain / 2
 	if fileW < 18 {
 		fileW = 18
 	}
-	progressW := remain - fileW
+	return rowLayout{
+		statusW:   statusW,
+		fileW:     fileW,
+		progressW: remain - fileW,
+		speedW:    speedW,
+		etaW:      etaW,
+	}
+}
 
+func renderFileRow(fs *fileState, lay rowLayout, lr *LiveRenderer) string {
 	// status
 	var st, col string
 	switch fs.status {
 	case "downloading":
 		st, col = "▶", "fg=yellow"
+	case "checking":
+		st, col = "…", "fg=cyan"
 	case "done":
 		st, col = "✓", "fg=green"
 	case "skip":
@@ -438,10 +735,24 @@ func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
 			st, col = "↻", "fg=yellow"
 		}
 	}
-	status := pad(colorize(st+" "+label, col, lr), statusW)
+	status := fit(colorize(st+" "+label, col, lr), lay.statusW)
 
 	// filename
-	name := ellipsizeMiddle(fs.path, fileW)
+	name := ellipsizeMiddle(fs.path, lay.fileW)
+
+	// Progress column: fixed-width bar + padded text. The widest progress
+	// text is " 1023.99 KiB/1023.99 KiB 100%" (29 columns).
+	textW := 29
+	if textW > lay.progressW-3 {
+		textW = lay.progressW - 3
+	}
+	if textW < 0 {
+		textW = 0
+	}
+	barW := lay.progressW - textW
+	if barW < 3 {
+		barW = 3
+	}
 
 	// progress
 	var p float64
@@ -454,74 +765,122 @@ func renderFileRow(fs *fileState, w int, lr *LiveRenderer) string {
 			p = 1
 		}
 	}
+	checking := fs.status == "checking"
+	checkingProgress := checking && fs.stageBytes > 0 && fs.total > 0
 	stagePhase := fs.status == "downloading" && (fs.stage == "merge" || fs.stage == "verify")
-	if stagePhase && fs.total > 0 {
-		// Show the merge/verify pass's own progress instead of a full bar.
+	var bar, progTxt string
+	switch {
+	case checkingProgress:
+		// Local file hashing during the skip check: show real check progress.
 		p = float64(fs.stageBytes) / float64(fs.total)
 		if p > 1 {
 			p = 1
 		}
-	}
-	bar := renderBar(progressW-18, p, lr) // leave room for numbers
-	progTxt := fmt.Sprintf(" %s/%s %s", humanBytes(fs.bytes), humanBytes(fs.total), percent(p))
-	if stagePhase {
-		verb := "verifying"
-		if fs.stage == "merge" {
-			verb = "merging"
-		}
-		progTxt = fmt.Sprintf(" %s %s", verb, percent(p))
-	}
-	progress := bar + progTxt
-	if utf8.RuneCountInString(progress) > progressW {
-		// simple cut if needed
-		runes := []rune(progress)
-		progress = string(runes[:progressW])
-	}
-
-	// speed (per-file, EMA smoothed)
-	now := time.Now()
-	if !fs.lastTime.IsZero() {
-		dt := now.Sub(fs.lastTime).Seconds()
-		if dt > 0.05 { // Only update if enough time passed (50ms min)
-			delta := fs.bytes - fs.lastBytes
-			instantSpeed := float64(delta) / dt
-			if instantSpeed >= 0 {
-				fs.smoothedSpeed = smoothSpeed(instantSpeed, fs.smoothedSpeed)
+		bar = renderBar(barW, p, lr)
+		progTxt = fmt.Sprintf(" checking %s", percent(p))
+	case checking:
+		// No byte-level progress (e.g. quick metadata lookup): animate an
+		// indeterminate bar so the row visibly shows activity.
+		bar = renderIndeterminateBar(barW, lr.animFrame)
+		progTxt = " checking"
+	default:
+		if stagePhase && fs.total > 0 {
+			// Show the merge/verify pass's own progress instead of a full bar.
+			p = float64(fs.stageBytes) / float64(fs.total)
+			if p > 1 {
+				p = 1
 			}
-			fs.lastTime = now
-			fs.lastBytes = fs.bytes
 		}
-	} else {
-		fs.lastTime = now
-		fs.lastBytes = fs.bytes
+		bar = renderBar(barW, p, lr)
+		progTxt = fmt.Sprintf(" %s/%s %s", humanBytes(fs.bytes), humanBytes(fs.total), percent(p))
+		if stagePhase {
+			verb := "verifying"
+			if fs.stage == "merge" {
+				verb = "merging"
+			}
+			progTxt = fmt.Sprintf(" %s %s", verb, percent(p))
+		}
 	}
-	speed := fs.smoothedSpeed
-	speedTxt := pad(humanBytes(int64(speed))+"/s", speedW)
+	progress := bar + fit(progTxt, textW)
 
-	// eta (use smoothed speed for stable ETA)
-	eta := "—"
-	if stagePhase {
-		speedTxt = pad("—", speedW)
-	} else if speed > 0 && fs.total > 0 && fs.bytes < fs.total {
-		rem := float64(fs.total-fs.bytes) / speed
-		eta = fmtDuration(time.Duration(rem) * time.Second)
+	// speed / eta
+	now := time.Now()
+	var speedTxt, etaTxt string
+	stageETA := func(speed float64) string {
+		if speed > 0 && fs.total > 0 && fs.stageBytes < fs.total {
+			rem := float64(fs.total-fs.stageBytes) / speed
+			return fmtDuration(time.Duration(rem) * time.Second)
+		}
+		return "—"
 	}
-	etaTxt := pad(eta, etaW)
+	switch {
+	case checking:
+		// Show hashing throughput/ETA when the check reports byte progress;
+		// indeterminate metadata checks have neither.
+		if checkingProgress {
+			fs.stageSamples, fs.stageSpeed = recordSpeed(fs.stageSamples, now, fs.stageBytes, speedWindow)
+			speed := fs.stageSpeed
+			if speed > 0 {
+				speedTxt = fit(humanBytes(int64(speed))+"/s", lay.speedW)
+			} else {
+				speedTxt = fit("—", lay.speedW)
+			}
+			etaTxt = fit(stageETA(speed), lay.etaW)
+		} else {
+			speedTxt = fit("—", lay.speedW)
+			etaTxt = fit("—", lay.etaW)
+		}
+	case fs.status != "downloading":
+		// Finished/skipped/failed rows have no transfer speed or ETA; showing
+		// one would only be the completion jump decaying to zero.
+		speedTxt = fit("—", lay.speedW)
+		etaTxt = fit("—", lay.etaW)
+	case stagePhase:
+		// Assembling/verifying report processed bytes via stageBytes; show
+		// that phase's throughput and ETA.
+		fs.stageSamples, fs.stageSpeed = recordSpeed(fs.stageSamples, now, fs.stageBytes, speedWindow)
+		speed := fs.stageSpeed
+		if speed > 0 {
+			speedTxt = fit(humanBytes(int64(speed))+"/s", lay.speedW)
+		} else {
+			speedTxt = fit("—", lay.speedW)
+		}
+		etaTxt = fit(stageETA(speed), lay.etaW)
+	default:
+		// downloading: sliding-window average speed
+		fs.dlSamples, fs.dlSpeed = recordSpeed(fs.dlSamples, now, fs.bytes, speedWindow)
+		speed := fs.dlSpeed
+		speedTxt = fit(humanBytes(int64(speed))+"/s", lay.speedW)
+		eta := "—"
+		if speed > 0 && fs.total > 0 && fs.bytes < fs.total {
+			rem := float64(fs.total-fs.bytes) / speed
+			eta = fmtDuration(time.Duration(rem) * time.Second)
+		}
+		etaTxt = fit(eta, lay.etaW)
+	}
 
-	return fmt.Sprintf("%s  %s  %s  %s  %s", status, pad(name, fileW), progress, speedTxt, etaTxt)
+	return fmt.Sprintf("%s  %s  %s  %s  %s", status, name, progress, speedTxt, etaTxt)
 }
 
-func headerRow(cols []string, w int) string {
-	parts := make([]string, len(cols))
-	for i, c := range cols {
-		parts[i] = bold(c)
+func (lr *LiveRenderer) headerRow(lay rowLayout) string {
+	parts := []string{
+		fit(lr.bold("Status"), lay.statusW),
+		fit(lr.bold("File"), lay.fileW),
+		fit(lr.bold("Progress"), lay.progressW),
+		fit(lr.bold("Speed"), lay.speedW),
+		fit(lr.bold("ETA"), lay.etaW),
 	}
-	s := strings.Join(parts, "  ")
-	if utf8.RuneCountInString(s) > w {
-		runes := []rune(s)
-		return string(runes[:w])
+	return strings.Join(parts, "  ")
+}
+
+// fit truncates s to at most w display columns (keeping ANSI sequences
+// intact) and pads it with spaces to exactly w columns.
+func fit(s string, w int) string {
+	if w <= 0 {
+		return ""
 	}
-	return s
+	s = ansi.Truncate(s, w, "")
+	return pad(s, w)
 }
 
 func ellipsizeMiddle(s string, w int) string {
@@ -537,7 +896,8 @@ func ellipsizeMiddle(s string, w int) string {
 }
 
 func pad(s string, w int) string {
-	r := utf8.RuneCountInString(s)
+	// Measure printable width so ANSI color codes don't eat into the padding.
+	r := ansi.StringWidth(s)
 	if r >= w {
 		return s
 	}
@@ -556,6 +916,34 @@ func renderBar(width int, p float64, lr *LiveRenderer) string {
 	return bar
 }
 
+// renderIndeterminateBar returns a fixed-width bar with a block sliding across
+// the track. Used for phases without byte-level progress (e.g. a skip check
+// that only performs metadata lookups).
+func renderIndeterminateBar(width, frame int) string {
+	if width < 3 {
+		width = 3
+	}
+	seg := width / 4
+	if seg < 1 {
+		seg = 1
+	}
+	cycle := width + seg
+	offset := frame % cycle
+	if offset < 0 {
+		offset = -offset
+	}
+	var b strings.Builder
+	b.Grow(width * 3)
+	for i := 0; i < width; i++ {
+		if (i-offset+cycle)%cycle < seg {
+			b.WriteString("█")
+		} else {
+			b.WriteString("░")
+		}
+	}
+	return b.String()
+}
+
 func percent(p float64) string {
 	return fmt.Sprintf("%3.0f%%", p*100)
 }
@@ -570,16 +958,25 @@ func humanBytes(n int64) string {
 		div *= unit
 		exp++
 	}
-	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+	return fmt.Sprintf("%.2f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 func fmtDuration(d time.Duration) string {
 	if d < 0 {
 		d = 0
 	}
-	h := int(d.Hours())
-	m := int(d.Minutes()) % 60
-	s := int(d.Seconds()) % 60
+	total := int64(d.Seconds())
+	h := total / 3600
+	m := (total % 3600) / 60
+	s := total % 60
+	if h >= 100 {
+		// Keep long ETAs within the fixed 9-column ETA field: "197d22h".
+		days := h / 24
+		if days > 999 {
+			return ">999d"
+		}
+		return fmt.Sprintf("%dd%02dh", days, h%24)
+	}
 	if h > 0 {
 		return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
 	}
@@ -628,5 +1025,16 @@ func colorize(s, style string, lr *LiveRenderer) string {
 	}
 }
 
-func bold(s string) string { return "\x1b[1m" + s + "\x1b[0m" }
-func dim(s string) string  { return "\x1b[2m" + s + "\x1b[0m" }
+func (lr *LiveRenderer) bold(s string) string {
+	if lr.noColor || !lr.supports {
+		return s
+	}
+	return "\x1b[1m" + s + "\x1b[0m"
+}
+
+func (lr *LiveRenderer) dim(s string) string {
+	if lr.noColor || !lr.supports {
+		return s
+	}
+	return "\x1b[2m" + s + "\x1b[0m"
+}

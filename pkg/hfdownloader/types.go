@@ -189,6 +189,13 @@ type Settings struct {
 	// hardlink, else copy), "symlink", "hardlink" or "copy".
 	LinkMode string
 
+	// HTTP2 enables HTTP/2 multiplexing. By default the downloader uses
+	// HTTP/1.1 so each concurrent range request gets its own TCP connection
+	// (and congestion window), which usually gives much higher throughput
+	// for large files on high-latency/lossy links than multiplexing all
+	// requests over a single HTTP/2 connection.
+	HTTP2 bool
+
 	// StallTimeout abandons and retries a transfer that delivers no data for
 	// this long (e.g. a connection that stays open but stops sending).
 	// Accepts duration strings: "60s", "2m". "0" disables the watchdog.
@@ -246,11 +253,12 @@ type Settings struct {
 // The Event field indicates the type of event:
 //   - "scan_start": Repository scanning has begun
 //   - "plan_item": A file has been added to the download plan
+//   - "file_check": Local skip check has started for a file
 //   - "file_start": Download of a file has started
 //   - "file_progress": Periodic progress update during download
 //   - "file_done": File download complete (check Message for "skip" info)
 //   - "retry": A retry attempt is being made
-//   - "error": An error occurred
+//   - "error": An error occurred (Path is set for per-file failures)
 //   - "done": All downloads complete
 type ProgressEvent struct {
 	// Time is when the event occurred (UTC).
@@ -279,7 +287,10 @@ type ProgressEvent struct {
 	// Total is the total expected size in bytes.
 	Total int64 `json:"total,omitempty"`
 
-	// Downloaded is the cumulative bytes downloaded so far.
+	// Downloaded is the cumulative bytes processed so far in the current
+	// phase: downloaded bytes for "file_progress", assembled/hashed bytes for
+	// "file_assemble"/"file_verify", and bytes hashed for local skip check
+	// progress events ("file_check").
 	Downloaded int64 `json:"downloaded,omitempty"`
 
 	// Attempt is the retry attempt number (1-based).
