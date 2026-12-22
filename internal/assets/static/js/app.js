@@ -28,25 +28,54 @@
   // Navigation
   // =========================================
 
+  function openMobileDrawer() {
+    $('#sidebar')?.classList.add('open');
+    $('#sidebarBackdrop')?.classList.add('active');
+    $('#mobileMenuBtn')?.setAttribute('aria-expanded', 'true');
+  }
+
+  function closeMobileDrawer() {
+    $('#sidebar')?.classList.remove('open');
+    $('#sidebarBackdrop')?.classList.remove('active');
+    $('#mobileMenuBtn')?.setAttribute('aria-expanded', 'false');
+  }
+
   function initNavigation() {
-    $$('.nav-item').forEach(item => {
+    $$('.nav-item, .mobile-nav-item').forEach(item => {
       item.addEventListener('click', (e) => {
         e.preventDefault();
         const page = item.dataset.page;
         navigateTo(page);
       });
     });
+
+    $('#mobileMenuBtn')?.addEventListener('click', () => {
+      if ($('#sidebar')?.classList.contains('open')) {
+        closeMobileDrawer();
+      } else {
+        openMobileDrawer();
+      }
+    });
+
+    $('#sidebarCloseBtn')?.addEventListener('click', closeMobileDrawer);
+    $('#sidebarBackdrop')?.addEventListener('click', closeMobileDrawer);
   }
 
   function navigateTo(page) {
-    // Update nav
-    $$('.nav-item').forEach(n => n.classList.remove('active'));
+    // Update desktop & mobile nav
+    $$('.nav-item, .mobile-nav-item').forEach(n => n.classList.remove('active'));
     $(`.nav-item[data-page="${page}"]`)?.classList.add('active');
+    $(`.mobile-nav-item[data-page="${page}"]`)?.classList.add('active');
 
     // Update page
     $$('.page').forEach(p => p.classList.remove('active'));
-    $(`#page-${page}`)?.classList.add('active');
+    const activePage = $(`#page-${page}`);
+    if (activePage) {
+      activePage.classList.add('active');
+      activePage.scrollTop = 0;
+    }
 
+    closeMobileDrawer();
     state.currentPage = page;
 
     // Load page data
@@ -103,15 +132,18 @@
   }
 
   function updateConnectionStatus(connected) {
-    const indicator = $('.status-indicator');
+    const indicators = $$('.status-indicator');
     const text = $('.status-text');
+    const mobileStatus = $('#mobileConnectionStatus');
 
     if (connected) {
-      indicator?.classList.add('connected');
+      indicators.forEach(ind => ind.classList.add('connected'));
       if (text) text.textContent = 'Connected';
+      if (mobileStatus) mobileStatus.title = 'Connected';
     } else {
-      indicator?.classList.remove('connected');
+      indicators.forEach(ind => ind.classList.remove('connected'));
       if (text) text.textContent = 'Reconnecting...';
+      if (mobileStatus) mobileStatus.title = 'Reconnecting...';
     }
   }
 
@@ -150,15 +182,17 @@
     const activeCount = Array.from(state.jobs.values())
       .filter(j => j.status === 'running' || j.status === 'queued' || j.status === 'paused').length;
 
-    const badge = $('#jobsBadge');
-    if (badge) {
-      if (activeCount > 0) {
-        badge.textContent = activeCount;
-        badge.style.display = 'block';
-      } else {
-        badge.style.display = 'none';
+    ['#jobsBadge', '#mobileJobsBadge'].forEach(sel => {
+      const badge = $(sel);
+      if (badge) {
+        if (activeCount > 0) {
+          badge.textContent = activeCount > 99 ? '99+' : activeCount;
+          badge.style.display = '';
+        } else {
+          badge.style.display = 'none';
+        }
       }
-    }
+    });
   }
 
   // =========================================
@@ -391,7 +425,7 @@
         <div class="analysis-body">
           <div class="analysis-section">
             <h4>${escapeHtml(data.message)}</h4>
-            <div style="display: flex; gap: 16px; margin-top: 20px;">
+            <div class="type-selection-actions">
               <button class="btn btn-primary" onclick="analyzeRepo('model')">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20" style="margin-right: 8px;">
                   <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
@@ -2474,12 +2508,14 @@
       if (e.target === $('#modalBackdrop')) hideModal();
     });
 
-    // ESC key to close modals
+    // ESC key to close modals or mobile drawer
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         const modal = $('#modalBackdrop');
         if (modal?.classList.contains('active')) {
           hideModal();
+        } else if ($('#sidebar')?.classList.contains('open')) {
+          closeMobileDrawer();
         }
       }
     });
