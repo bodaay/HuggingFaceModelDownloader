@@ -56,17 +56,35 @@ type Job struct {
 	//   - []string{"gguf"} matches all GGUF files
 	Filters []string
 
-	// Excludes specify patterns to exclude from download, matched case-insensitively.
+	// Excludes specify patterns to exclude from download.
 	// Files matching any exclude pattern will be skipped, even if they match a filter.
-	// Excludes are applied after filters.
+	// Excludes are applied after filters/includes.
+	//
+	// Patterns containing glob wildcards (*, ?, [...]) or ending with "/" are
+	// matched against the repo-relative path with hf-CLI style fnmatch
+	// semantics (case-sensitive; '*' matches across '/'). Other patterns keep
+	// the legacy case-insensitive substring matching on the path or file name.
 	//
 	// Examples:
 	//   - []string{".md"} excludes all markdown files
 	//   - []string{"fp16", "fp32"} excludes full precision models
 	//   - []string{"onnx"} excludes ONNX format files
+	//   - []string{"*.bin"} excludes all .bin files (glob, hf CLI style)
 	//
 	// Credits: Feature suggested by jeroenkroese (#41)
 	Excludes []string
+
+	// IncludePatterns is an hf-CLI style allow list of glob patterns matched
+	// against repo-relative paths (Python fnmatchcase semantics: '*' matches
+	// across '/', '?' matches one rune, '[...]' is a character class, matching
+	// is case-sensitive, and a trailing '/' selects everything in that
+	// folder). When non-empty, only files matching at least one pattern are
+	// downloaded; unlike Filters, unmatched supporting files are not kept
+	// automatically.
+	//
+	// The CLI populates this from `--include` and from positional filenames
+	// (`download REPO FILE...`).
+	IncludePatterns []string
 
 	// ExactMatch controls how Filters are matched. When false (the default),
 	// each filter is matched as a case-insensitive substring (see Filters).

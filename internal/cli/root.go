@@ -100,6 +100,8 @@ func newDownloadCmd(ctx context.Context, ro *RootOpts) *cobra.Command {
 	var legacy bool
 	var legacyOutput string
 	var localDir string
+	var repoType string
+	var maxWorkers int
 
 	// Proxy settings
 	var proxyURL string
@@ -108,11 +110,27 @@ func newDownloadCmd(ctx context.Context, ro *RootOpts) *cobra.Command {
 	var noEnvProxy bool
 
 	cmd := &cobra.Command{
-		Use:   "download [REPO]",
+		Use:   "download [REPO] [FILE...]",
 		Short: "Download a model or dataset from the Hugging Face Hub",
-		Args:  cobra.MaximumNArgs(1),
+		Args:  cobra.ArbitraryArgs,
 		PreRunE: func(cmd *cobra.Command, args []string) error {
-			return applySettingsDefaults(cmd, ro, cfg)
+			if err := applySettingsDefaults(cmd, ro, cfg); err != nil {
+				return err
+			}
+			if maxWorkers > 0 && !cmd.Flags().Changed("max-active") {
+				cfg.MaxActiveDownloads = maxWorkers
+			}
+			if strings.TrimSpace(repoType) != "" {
+				switch strings.ToLower(strings.TrimSpace(repoType)) {
+				case "model":
+					job.IsDataset = false
+				case "dataset":
+					job.IsDataset = true
+				default:
+					return fmt.Errorf("unsupported --repo-type %q (supported: model, dataset)", repoType)
+				}
+			}
+			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			finalJob, finalCfg, err := finalize(cmd, ro, args, job, cfg, legacy, legacyOutput, localDir, proxyURL, proxyUser, proxyPass, noEnvProxy)
@@ -169,9 +187,12 @@ func newDownloadCmd(ctx context.Context, ro *RootOpts) *cobra.Command {
 	// Job flags
 	cmd.Flags().StringVarP(&job.Repo, "repo", "r", "", "Repository ID (owner/name). If omitted, positional REPO is used")
 	cmd.Flags().BoolVar(&job.IsDataset, "dataset", false, "Treat repo as a dataset")
+	cmd.Flags().StringVar(&repoType, "repo-type", "", "Repository type: model or dataset (hf CLI compatible)")
+	cmd.Flags().StringVar(&repoType, "type", "", "Alias for --repo-type")
 	cmd.Flags().StringVarP(&job.Revision, "revision", "b", "main", "Revision/branch to download (e.g. main, refs/pr/1)")
 	cmd.Flags().StringSliceVarP(&job.Filters, "filters", "F", nil, "Comma-separated filters to match LFS artifacts (e.g. q4_0,q5_0)")
-	cmd.Flags().StringSliceVarP(&job.Excludes, "exclude", "E", nil, "Comma-separated patterns to exclude (e.g. .md,fp16)")
+	cmd.Flags().StringArrayVar(&job.IncludePatterns, "include", nil, "Glob patterns of files to include, hf CLI style (e.g. \"UD-IQ3_XXS/*\", \"*.gguf\"); repeat for multiple patterns")
+	cmd.Flags().StringSliceVarP(&job.Excludes, "exclude", "E", nil, "Patterns to exclude: legacy substrings or hf CLI globs (e.g. .md,fp16 or *.bin)")
 	cmd.Flags().BoolVar(&job.AppendFilterSubdir, "append-filter-subdir", false, "Append each filter as a subdirectory")
 	cmd.Flags().StringVar(&job.Shards, "shards", "", "Only these shards of split files, e.g. 1-100 or 1-50,120-185 (download a large model in batches)")
 	cmd.Flags().BoolVar(&job.ExactMatch, "exact", false, "Match filters against whole name segments instead of substrings (e.g. -F q6_k matches Q6_K but not Q6_K_XL)")
@@ -181,6 +202,7 @@ func newDownloadCmd(ctx context.Context, ro *RootOpts) *cobra.Command {
 	cmd.Flags().StringVar(&cfg.StaleTimeout, "stale-timeout", "5m", "Timeout for stale incomplete downloads")
 	cmd.Flags().IntVarP(&cfg.Concurrency, "connections", "c", 8, "Per-file concurrent connections for LFS range requests")
 	cmd.Flags().IntVar(&cfg.MaxActiveDownloads, "max-active", 3, "Maximum number of files downloading at once")
+	cmd.Flags().IntVar(&maxWorkers, "max-workers", 0, "Alias for --max-active (hf CLI compatibility)")
 	cmd.Flags().StringVar(&cfg.MultipartThreshold, "multipart-threshold", "32MiB", "Use multipart/range downloads only for files >= this size")
 	cmd.Flags().StringVar(&cfg.Verify, "verify", "size", "Verification for non-LFS files: none|size|etag|sha256")
 	cmd.Flags().IntVar(&cfg.Retries, "retries", 4, "Max retry attempts per HTTP request/part")
@@ -194,7 +216,7 @@ func newDownloadCmd(ctx context.Context, ro *RootOpts) *cobra.Command {
 	cmd.Flags().BoolVar(&cfg.NoFriendlyView, "no-friendly", false, "Do not create friendly view symlinks (models/, datasets/)")
 	cmd.Flags().BoolVar(&legacy, "legacy", false, "Use flat directory structure (v2.x behavior); pair with -o to choose the directory")
 	cmd.Flags().StringVarP(&legacyOutput, "output", "o", "", "Output directory for --legacy mode (default: Models/ or Datasets/)")
-	cmd.Flags().StringVar(&localDir, "local-dir", "", "Download real files (not HF cache symlinks) into this directory, like `huggingface-cli download --local-dir`")
+	cmd.Flags().StringVar(&localDir, "local-dir", "", "Download real files (not HF cache symlinks) into this directory (huggingface-cli compatible)")
 
 	// Proxy flags
 	cmd.Flags().StringVarP(&proxyURL, "proxy", "x", "", "Proxy URL (http://, https://, or socks5://)")
@@ -271,9 +293,15 @@ func finalize(cmd *cobra.Command, ro *RootOpts, args []string, job *hfdownloader
 		c.Proxy.NoEnvProxy = noEnvProxy
 	}
 
-	// Repo from args
-	if j.Repo == "" && len(args) > 0 {
-		j.Repo = args[0]
+	// Repo and positional filenames (hf CLI: `download REPO [FILE...]`).
+	var files []string
+	if j.Repo == "" {
+		if len(args) > 0 {
+			j.Repo = args[0]
+			files = args[1:]
+		}
+	} else {
+		files = args
 	}
 
 	// Parse filters from repo:filter syntax
@@ -290,6 +318,10 @@ func finalize(cmd *cobra.Command, ro *RootOpts, args []string, job *hfdownloader
 	}
 	if !hfdownloader.IsValidModelName(j.Repo) {
 		return j, c, fmt.Errorf("invalid repo id %q (expected owner/name)", j.Repo)
+	}
+
+	if err := applyHFFilenames(&j, files); err != nil {
+		return j, c, err
 	}
 
 	// Directory resolution: by default (no flags) we download into the HF
@@ -335,6 +367,9 @@ func buildCommandString(cmd *cobra.Command, job hfdownloader.Job, cfg hfdownload
 	}
 	for _, f := range job.Filters {
 		parts = append(parts, "-F", f)
+	}
+	for _, p := range job.IncludePatterns {
+		parts = append(parts, "--include", p)
 	}
 	for _, e := range job.Excludes {
 		parts = append(parts, "-E", e)
@@ -536,6 +571,49 @@ func applySettingsDefaults(cmd *cobra.Command, ro *RootOpts, dst *hfdownloader.S
 		}
 	}
 
+	return nil
+}
+
+// applyHFFilenames translates hf-CLI positional filenames
+// (`download REPO FILE...`) into IncludePatterns. Arguments ending in "/"
+// select a folder ("art/" becomes "art/**"). Matching hf CLI behaviour:
+// combining a folder argument with --include/--exclude is an error, and
+// explicit filenames cause --include/--exclude to be ignored with a warning.
+func applyHFFilenames(j *hfdownloader.Job, files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	var regular, folders []string
+	for _, f := range files {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		if strings.HasSuffix(f, "/") || strings.HasSuffix(f, "\\") {
+			f = strings.Trim(strings.ReplaceAll(f, "\\", "/"), "/")
+			if f != "" {
+				folders = append(folders, f)
+			}
+			continue
+		}
+		regular = append(regular, f)
+	}
+	if len(regular) == 0 && len(folders) == 0 {
+		return nil
+	}
+	hasIncludeOrExclude := len(j.IncludePatterns) > 0 || len(j.Excludes) > 0
+	if len(folders) > 0 && hasIncludeOrExclude {
+		return fmt.Errorf("cannot combine a folder argument (%s/) with --include or --exclude; use --include \"%s/*\" instead", folders[0], folders[0])
+	}
+	if len(regular) > 0 && hasIncludeOrExclude {
+		fmt.Fprintln(os.Stderr, "warning: ignoring --include/--exclude because filenames were given explicitly")
+		j.Excludes = nil
+	}
+	allow := append([]string(nil), regular...)
+	for _, f := range folders {
+		allow = append(allow, f+"/**")
+	}
+	j.IncludePatterns = allow
 	return nil
 }
 

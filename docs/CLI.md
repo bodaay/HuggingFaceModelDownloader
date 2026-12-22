@@ -104,11 +104,39 @@ hfdownloader download meta-llama/Llama-2-7b
 Download models or datasets from HuggingFace Hub.
 
 ```
-hfdownloader download [REPO] [flags]
+hfdownloader download [REPO] [FILE...] [flags]
 ```
 
 The `download` subcommand is required: `hfdownloader owner/name` fails with
 `unknown command`. Running `hfdownloader` with no arguments prints help.
+
+#### hf CLI-compatible syntax
+
+`download` accepts the common `hf download` argument forms:
+
+```bash
+# Include patterns
+hfdownloader download unsloth/DeepSeek-V4.1-Flash-1214-GGUF \
+  --include "UD-IQ3_XXS/*" --local-dir ./models/unsloth-1214
+
+# Positional filenames (or a folder ending in "/")
+hfdownloader download unsloth/DeepSeek-V4.1-Flash-1214-GGUF \
+  dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf mmproj-BF16.gguf \
+  --local-dir ./models/unsloth-1214
+```
+
+- Positional filenames after the repo select exactly those paths (globs work;
+  `dir/` selects a folder). As in `hf download`, explicit filenames override
+  `--include`/`--exclude`, and a folder argument cannot be combined with them.
+- `--include` / `--exclude` accept hf-style glob patterns (Python
+  `fnmatchcase`: `*` matches across `/`, `?` one character, `[abc]` classes,
+  matching is case-sensitive, a trailing `/` selects the folder). Patterns in
+  `--exclude` without wildcards keep the legacy substring matching.
+- `--repo-type` / `--type` accepts `model` or `dataset`; `--max-workers` is an
+  alias for `--max-active`.
+
+Note: `--local-dir` still writes files under `<local-dir>/<owner>/<name>/`
+(see below), unlike `hf download --local-dir`.
 
 #### Repository Selection
 
@@ -116,9 +144,11 @@ The `download` subcommand is required: `hfdownloader owner/name` fails with
 |------|-------|------|---------|-------------|
 | `--repo` | `-r` | string | | Repository ID (owner/name) |
 | `--dataset` | | bool | `false` | Treat as dataset |
+| `--repo-type`, `--type` | | string | | Repository type: `model` or `dataset` (hf CLI compatible) |
 | `--revision` | `-b` | string | `main` | Branch, tag, or commit |
 | `--filters` | `-F` | strings | | Comma-separated LFS filters |
-| `--exclude` | `-E` | strings | | Patterns to exclude |
+| `--include` | | strings | | Glob patterns of files to include (hf CLI style, repeatable) |
+| `--exclude` | `-E` | strings | | Patterns to exclude (legacy substrings or hf CLI globs) |
 | `--exact` | | bool | `false` | Match filters against whole name segments, not substrings (e.g. `-F q6_k` matches `Q6_K` but not `Q6_K_XL`) |
 | `--append-filter-subdir` | | bool | `false` | Create subdirs per filter |
 
@@ -128,6 +158,7 @@ The `download` subcommand is required: `hfdownloader owner/name` fails with
 |------|-------|------|---------|-------------|
 | `--connections` | `-c` | int | `8` | Connections per file |
 | `--max-active` | | int | `3` | Max concurrent downloads |
+| `--max-workers` | | int | | Alias for `--max-active` (hf CLI compatible) |
 | `--multipart-threshold` | | string | `32MiB` | Min size for multipart |
 
 #### Reliability

@@ -120,9 +120,32 @@ func scanRepo(ctx context.Context, httpc *http.Client, token string, job Job, cf
 		relLower := strings.ToLower(rel)
 		isLFS := n.LFS != nil
 
-		// Check excludes first - if file matches any exclude pattern, skip it
+		// hf-CLI style allow list: when --include (or positional filenames)
+		// is given, keep only matching files.
+		if len(job.IncludePatterns) > 0 {
+			matched := false
+			for _, pat := range job.IncludePatterns {
+				if filtermatch.GlobMatch(rel, pat) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil
+			}
+		}
+
+		// Check excludes - if file matches any exclude pattern, skip it.
+		// Glob patterns use hf-CLI fnmatch semantics; plain patterns keep the
+		// legacy case-insensitive substring behaviour.
 		// Credits: Exclude feature suggested by jeroenkroese (#41)
 		for _, ex := range job.Excludes {
+			if filtermatch.HasGlobMeta(ex) {
+				if filtermatch.GlobMatch(rel, ex) {
+					return nil // excluded
+				}
+				continue
+			}
 			exLower := strings.ToLower(ex)
 			if strings.Contains(nameLower, exLower) || strings.Contains(relLower, exLower) {
 				return nil // excluded
