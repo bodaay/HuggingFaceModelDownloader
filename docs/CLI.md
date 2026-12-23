@@ -130,7 +130,10 @@ hfdownloader download unsloth/DeepSeek-V4.1-Flash-1214-GGUF \
   `--include`/`--exclude`, and a folder argument cannot be combined with them.
 - `--include` / `--exclude` accept hf-style glob patterns (Python
   `fnmatchcase`: `*` matches across `/`, `?` one character, `[abc]` classes,
-  matching is case-sensitive, a trailing `/` selects the folder). Patterns in
+  matching is case-sensitive, a trailing `/` selects the folder). Both the
+  multi-value form (`--include "pattern1" "pattern2"`, as in older
+  `huggingface-cli download` docs) and repeated flags
+  (`--include "pattern1" --include "pattern2"`) are supported. Patterns in
   `--exclude` without wildcards keep the legacy substring matching.
 - `--repo-type` / `--type` accepts `model` or `dataset`; `--max-workers` is an
   alias for `--max-active`.

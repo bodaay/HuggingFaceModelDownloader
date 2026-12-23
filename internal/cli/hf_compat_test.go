@@ -92,6 +92,38 @@ func TestFinalize_HFFilenamesIgnoreIncludeExclude(t *testing.T) {
 	}
 }
 
+func TestNormalizeMultiValueFlags(t *testing.T) {
+	cases := []struct {
+		in, want []string
+	}{
+		{
+			in:   []string{"download", "repo", "--include", "a", "b", "--local-dir", "/x"},
+			want: []string{"download", "repo", "--include", "a", "--include", "b", "--local-dir", "/x"},
+		},
+		{
+			in:   []string{"download", "repo", "--exclude", "*.md", "*.txt", "--quiet"},
+			want: []string{"download", "repo", "--exclude", "*.md", "--exclude", "*.txt", "--quiet"},
+		},
+		{
+			in:   []string{"download", "repo", "--include", "a", "--include", "b"},
+			want: []string{"download", "repo", "--include", "a", "--include", "b"},
+		},
+		{
+			in:   []string{"download", "repo", "--include"},
+			want: []string{"download", "repo", "--include"},
+		},
+		{
+			in:   []string{"download", "repo", "--include", "a", "--", "file.gguf"},
+			want: []string{"download", "repo", "--include", "a", "--", "file.gguf"},
+		},
+	}
+	for _, tc := range cases {
+		if got := normalizeMultiValueFlags(tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("normalizeMultiValueFlags(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestDownloadRepoTypeValidation(t *testing.T) {
 	ro := &RootOpts{}
 	cmd := newDownloadCmd(context.Background(), ro)

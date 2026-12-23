@@ -84,6 +84,7 @@ func Execute(version string) error {
 		return downloadRunE(cmd, args)
 	}
 	root.SetHelpCommand(&cobra.Command{Use: "help", Hidden: true})
+	root.SetArgs(normalizeMultiValueFlags(os.Args[1:]))
 
 	if err := root.ExecuteContext(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -191,7 +192,7 @@ func newDownloadCmd(ctx context.Context, ro *RootOpts) *cobra.Command {
 	cmd.Flags().StringVar(&repoType, "type", "", "Alias for --repo-type")
 	cmd.Flags().StringVarP(&job.Revision, "revision", "b", "main", "Revision/branch to download (e.g. main, refs/pr/1)")
 	cmd.Flags().StringSliceVarP(&job.Filters, "filters", "F", nil, "Comma-separated filters to match LFS artifacts (e.g. q4_0,q5_0)")
-	cmd.Flags().StringArrayVar(&job.IncludePatterns, "include", nil, "Glob patterns of files to include, hf CLI style (e.g. \"UD-IQ3_XXS/*\", \"*.gguf\"); repeat for multiple patterns")
+	cmd.Flags().StringArrayVar(&job.IncludePatterns, "include", nil, "Glob patterns of files to include, hf CLI style (e.g. \"UD-IQ3_XXS/*\" \"*.gguf\"; repeatable)")
 	cmd.Flags().StringSliceVarP(&job.Excludes, "exclude", "E", nil, "Patterns to exclude: legacy substrings or hf CLI globs (e.g. .md,fp16 or *.bin)")
 	cmd.Flags().BoolVar(&job.AppendFilterSubdir, "append-filter-subdir", false, "Append each filter as a subdirectory")
 	cmd.Flags().StringVar(&job.Shards, "shards", "", "Only these shards of split files, e.g. 1-100 or 1-50,120-185 (download a large model in batches)")
@@ -572,6 +573,44 @@ func applySettingsDefaults(cmd *cobra.Command, ro *RootOpts, dst *hfdownloader.S
 	}
 
 	return nil
+}
+
+// normalizeMultiValueFlags rewrites argparse/hf-CLI style multi-value list
+// flags (`--include "a" "b"`, `--exclude "*.md" "*.txt"`) into repeated flags
+// (`--include a --include b`), because pflag consumes only one value per
+// occurrence. Repeated flags are left unchanged.
+func normalizeMultiValueFlags(args []string) []string {
+	isListFlag := func(a string) bool {
+		return a == "--include" || a == "--exclude"
+	}
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if !isListFlag(a) {
+			out = append(out, a)
+			continue
+		}
+		// Find the run of values following this flag. A value starting with
+		// '-' belongs to the next flag.
+		j := i + 1
+		for j < len(args) && args[j] != "--" && !strings.HasPrefix(args[j], "-") {
+			j++
+		}
+		out = append(out, a)
+		if j == i+1 {
+			continue // no value: let pflag report the missing argument
+		}
+		out = append(out, args[i+1])
+		for k := i + 2; k < j; k++ {
+			out = append(out, a, args[k])
+		}
+		i = j - 1
+	}
+	return out
 }
 
 // applyHFFilenames translates hf-CLI positional filenames
