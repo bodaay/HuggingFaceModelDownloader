@@ -45,11 +45,11 @@ type hfLfsInfo struct {
 }
 
 // buildHTTPClientWithProxy creates an HTTP client with proxy support.
-func buildHTTPClientWithProxy(proxy *ProxyConfig) *http.Client {
-	client, err := BuildHTTPClient(proxy)
+func buildHTTPClientWithProxy(proxy *ProxyConfig, useHTTP2 bool) *http.Client {
+	client, err := BuildHTTPClientWithHTTP2(proxy, useHTTP2)
 	if err != nil {
 		// Fallback to no proxy on error
-		client, _ = BuildHTTPClient(&ProxyConfig{NoEnvProxy: true})
+		client, _ = BuildHTTPClientWithHTTP2(&ProxyConfig{NoEnvProxy: true}, useHTTP2)
 	}
 	return client
 }

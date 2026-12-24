@@ -127,7 +127,7 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 		return fmt.Errorf("invalid multipart-threshold: %w", err)
 	}
 
-	httpc := buildHTTPClientWithProxy(cfg.Proxy)
+	httpc := buildHTTPClientWithProxy(cfg.Proxy, cfg.HTTP2)
 
 	emit := func(ev ProgressEvent) {
 		if progress != nil {
@@ -229,10 +229,14 @@ LOOP:
 			// blob complete and only link it (unsloth repos, for example,
 			// ship byte-identical quants under different names).
 			if useHFCache && it.SHA256 != "" {
-				l, _ := blobLocks.LoadOrStore(it.SHA256, &sync.Mutex{})
-				mu := l.(*sync.Mutex)
-				mu.Lock()
-				defer mu.Unlock()
+				l, _ := blobLocks.LoadOrStore(it.SHA256, make(chan struct{}, 1))
+				lock := l.(chan struct{})
+				select {
+				case lock <- struct{}{}:
+					defer func() { <-lock }()
+				case <-ctx.Done():
+					return
+				}
 			}
 
 			finalRel := it.RelativePath
@@ -242,23 +246,48 @@ LOOP:
 				finalRel = filepath.ToSlash(filepath.Join(it.Subdir, it.RelativePath))
 			}
 
+			// Report a per-file failure to progress listeners (with the path
+			// so UIs can mark the row as failed immediately) and to the error
+			// collector that Download returns once all workers finish.
+			fail := func(err error) {
+				// A user-initiated cancel (or parent deadline) is an abort,
+				// not a per-file failure: let Download return ctx.Err()
+				// instead of marking every active row as failed.
+				if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+					return
+				}
+				emit(ProgressEvent{Level: "error", Event: "error", Path: finalRel, Message: err.Error()})
+				select {
+				case errCh <- err:
+				default:
+				}
+			}
+
 			var dst string
 			var skipCheck func() (bool, string, error)
 
 			if useHFCache {
 				// HF Cache mode: check blob existence
 				skipCheck = func() (bool, string, error) {
+					if fileCtx.Err() != nil {
+						return false, "", fileCtx.Err()
+					}
 					if it.SHA256 != "" {
 						status, _, err := repoDir.CheckBlob(it.SHA256)
 						if err != nil {
 							return false, "", err
 						}
 						if status == BlobComplete {
-							// Blob exists, but ensure symlinks are in place
-							if err := repoDir.createSnapshotSymlink(plan.Commit, it.RelativePath, it.SHA256); err == nil {
+							// Blob exists, but ensure symlinks are in place.
+							// In copy-only link mode this copies the blob, so
+							// pass the file context for prompt cancellation.
+							if err := repoDir.createSnapshotSymlinkCtx(fileCtx, plan.Commit, it.RelativePath, it.SHA256); err == nil {
 								if !cfg.NoFriendlyView {
 									repoDir.CreateFriendlySymlink(plan.Commit, it.RelativePath, filterSubdir)
 								}
+							}
+							if fileCtx.Err() != nil {
+								return false, "", fileCtx.Err()
 							}
 							return true, "blob exists", nil
 						}
@@ -275,25 +304,30 @@ LOOP:
 				base := destinationBase(job, cfg)
 				dst = filepath.Join(base, finalRel)
 				skipCheck = func() (bool, string, error) {
-					return shouldSkipLocal(it, dst)
+					return shouldSkipLocalCtx(fileCtx, it, dst, func(done int64) {
+						emit(ProgressEvent{
+							Event:      "file_check",
+							Path:       finalRel,
+							Total:      it.Size,
+							Downloaded: done,
+						})
+					})
 				}
 			}
 
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				select {
-				case errCh <- err:
-				default:
-				}
+				fail(err)
 				return
 			}
+
+			// Announce the local skip check so progress UIs can show a
+			// "checking" state while it runs.
+			emit(ProgressEvent{Event: "file_check", Path: finalRel, Total: it.Size})
 
 			// Check if we can skip
 			alreadyOK, reason, err := skipCheck()
 			if err != nil {
-				select {
-				case errCh <- err:
-				default:
-				}
+				fail(err)
 				return
 			}
 			if alreadyOK {
@@ -324,10 +358,7 @@ LOOP:
 				dlErr = downloadSingle(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst, emit)
 			}
 			if dlErr != nil {
-				select {
-				case errCh <- &DownloadError{Path: finalRel, Err: dlErr}:
-				default:
-				}
+				fail(&DownloadError{Path: finalRel, Err: dlErr})
 				return
 			}
 
@@ -350,10 +381,7 @@ LOOP:
 				if errors.As(verr, &ve) {
 					_ = os.Remove(dst)
 				}
-				select {
-				case errCh <- verr:
-				default:
-				}
+				fail(verr)
 				return
 			}
 
@@ -363,10 +391,7 @@ LOOP:
 				sha := it.SHA256
 				result, err := repoDir.StoreDownloadedFile(dst, it.RelativePath, plan.Commit, sha, filterSubdir, cfg.NoFriendlyView)
 				if err != nil {
-					select {
-					case errCh <- fmt.Errorf("store file %s: %w", finalRel, err):
-					default:
-					}
+					fail(fmt.Errorf("store file %s: %w", finalRel, err))
 					return
 				}
 				finalSHA256 = result.SHA256 // Use computed SHA256 from store result
@@ -401,9 +426,7 @@ LOOP:
 		}
 	}
 	if len(errs) > 0 {
-		joined := errors.Join(errs...)
-		emit(ProgressEvent{Level: "error", Event: "error", Message: joined.Error()})
-		return joined
+		return errors.Join(errs...)
 	}
 
 	if ctx.Err() != nil {
@@ -713,6 +736,59 @@ func removeMultipartParts(dst string) {
 	_ = os.Remove(multipartLayoutFile(dst))
 }
 
+// multipartHead resolves a file's size with HEAD when the plan doesn't have
+// one, retrying retryable network/HTTP failures with the configured backoff.
+func multipartHead(ctx context.Context, httpc *http.Client, token string, cfg Settings, it PlanItem, emit func(ProgressEvent)) (int64, error) {
+	retry := newRetry(cfg)
+	var lastErr error
+	for attempt := 0; attempt <= cfg.Retries; attempt++ {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		req, _ := http.NewRequestWithContext(ctx, "HEAD", it.URL, nil)
+		addAuth(req, token)
+		resp, err := httpc.Do(req)
+		var serverWait time.Duration
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			lastErr = err
+		} else {
+			status := resp.StatusCode
+			clen := resp.Header.Get("Content-Length")
+			serverWait = retryAfter(resp)
+			resp.Body.Close()
+			if status >= 400 {
+				apiErr := downloadStatusError(resp, it)
+				if !apiErr.IsRetryable() {
+					return 0, apiErr
+				}
+				lastErr = apiErr
+			} else {
+				var n int64
+				if clen != "" {
+					fmt.Sscan(clen, &n)
+				}
+				return n, nil
+			}
+		}
+		if attempt < cfg.Retries {
+			if emit != nil {
+				emit(ProgressEvent{Event: "retry", Path: it.RelativePath, Attempt: attempt + 1, Message: lastErr.Error()})
+			}
+			d := retry.Next()
+			if serverWait > d {
+				d = serverWait
+			}
+			if !sleepCtx(ctx, d) {
+				return 0, ctx.Err()
+			}
+		}
+	}
+	return 0, lastErr
+}
+
 // globEscape escapes glob metacharacters so a literal path can prefix a pattern.
 func globEscape(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`)
@@ -725,26 +801,16 @@ func globEscape(s string) string {
 
 // downloadMultipart downloads a file using multiple parallel range requests.
 func downloadMultipart(ctx context.Context, httpc *http.Client, token string, job Job, cfg Settings, it PlanItem, dst string, emit func(ProgressEvent)) error {
-	// HEAD to resolve size
-	req, _ := http.NewRequestWithContext(ctx, "HEAD", it.URL, nil)
-	addAuth(req, token)
-	resp, err := httpc.Do(req)
-	if err != nil {
-		return err
-	}
-	resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		if apiErr := downloadStatusError(resp, it); !apiErr.IsRetryable() {
-			return apiErr
-		}
-	}
-
+	// Only probe with HEAD when the plan doesn't carry a size. For LFS files
+	// the size is already known, and an extra HEAD here used to make flaky
+	// CDN connections fail the whole file without any retry; the range
+	// requests below already surface HTTP/network errors (with retries).
 	if it.Size == 0 {
-		if clen := resp.Header.Get("Content-Length"); clen != "" {
-			var n int64
-			fmt.Sscan(clen, &n)
-			it.Size = n
+		n, err := multipartHead(ctx, httpc, token, cfg, it, emit)
+		if err != nil {
+			return err
 		}
+		it.Size = n
 	}
 	if it.Size == 0 {
 		return downloadSingle(ctx, httpc, token, job, cfg, it, dst, emit)
