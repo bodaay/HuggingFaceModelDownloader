@@ -100,31 +100,53 @@ func (p *ProxyConfig) IsSocks() bool {
 
 // BuildHTTPClient creates an HTTP client with proxy support.
 // If proxy is nil or not configured, falls back to environment proxy settings.
+// It uses HTTP/1.1 so concurrent range requests use separate TCP connections.
 func BuildHTTPClient(proxy *ProxyConfig) (*http.Client, error) {
+	return BuildHTTPClientWithHTTP2(proxy, false)
+}
+
+// BuildHTTPClientWithHTTP2 creates an HTTP client with proxy support, using
+// HTTP/2 multiplexing when useHTTP2 is true. The default (false) uses HTTP/1.1
+// so each concurrent request gets its own TCP connection.
+func BuildHTTPClientWithHTTP2(proxy *ProxyConfig, useHTTP2 bool) (*http.Client, error) {
 	if proxy != nil && proxy.IsSocks() {
-		return buildSOCKS5Client(proxy)
+		return buildSOCKS5Client(proxy, useHTTP2)
 	}
-	return buildHTTPProxyClient(proxy)
+	return buildHTTPProxyClient(proxy, useHTTP2)
 }
 
 // newBaseTransport returns a transport with timeouts on every phase that can
 // otherwise block forever: dialing, waiting for response headers, and silent
 // HTTP/2 connections (detected with pings). Body reads are guarded separately
 // by the downloader's stall watchdog (github issues #87, #88).
-func newBaseTransport() *http.Transport {
-	return &http.Transport{
+//
+// Unless useHTTP2 is set it speaks HTTP/1.1 only: Go's HTTP/2 transport
+// multiplexes every request to a host onto a single TCP connection, whose
+// shared congestion window caps total throughput on high-latency/lossy links.
+// With HTTP/1.1 each parallel range request opens its own connection.
+func newBaseTransport(useHTTP2 bool) *http.Transport {
+	tr := &http.Transport{
 		DialContext:           baseDialer().DialContext,
-		ForceAttemptHTTP2:     true, // a custom DialContext would otherwise disable HTTP/2
-		MaxIdleConns:          64,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   128,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-		HTTP2: &http.HTTP2Config{
+		ReadBufferSize:        64 << 10,
+		WriteBufferSize:       32 << 10,
+	}
+	if useHTTP2 {
+		tr.ForceAttemptHTTP2 = true // a custom DialContext would otherwise disable HTTP/2
+		tr.HTTP2 = &http.HTTP2Config{
 			SendPingTimeout: 30 * time.Second,
 			PingTimeout:     15 * time.Second,
-		},
+		}
+	} else {
+		tr.Protocols = new(http.Protocols)
+		tr.Protocols.SetHTTP1(true)
 	}
+	return tr
 }
 
 func baseDialer() *net.Dialer {
@@ -132,8 +154,8 @@ func baseDialer() *net.Dialer {
 }
 
 // buildHTTPProxyClient creates a client for HTTP/HTTPS proxies.
-func buildHTTPProxyClient(proxyCfg *ProxyConfig) (*http.Client, error) {
-	tr := newBaseTransport()
+func buildHTTPProxyClient(proxyCfg *ProxyConfig, useHTTP2 bool) (*http.Client, error) {
+	tr := newBaseTransport(useHTTP2)
 
 	// Configure proxy
 	if proxyCfg != nil && proxyCfg.URL != "" {
@@ -174,7 +196,7 @@ func buildHTTPProxyClient(proxyCfg *ProxyConfig) (*http.Client, error) {
 }
 
 // buildSOCKS5Client creates a client for SOCKS5 proxies.
-func buildSOCKS5Client(proxyCfg *ProxyConfig) (*http.Client, error) {
+func buildSOCKS5Client(proxyCfg *ProxyConfig, useHTTP2 bool) (*http.Client, error) {
 	proxyURL, err := proxyCfg.GetProxyURL()
 	if err != nil {
 		return nil, err
@@ -211,10 +233,9 @@ func buildSOCKS5Client(proxyCfg *ProxyConfig) (*http.Client, error) {
 		}
 	}
 
-	// Create transport with SOCKS5 dialer. HTTP/2 stays off here (as before):
-	// ForceAttemptHTTP2 is deliberately not set for proxied connections.
-	tr := newBaseTransport()
-	tr.ForceAttemptHTTP2 = false
+	// Create transport with SOCKS5 dialer. HTTP/1.1 (one connection per
+	// request) is the default; useHTTP2 enables HTTP/2 multiplexing.
+	tr := newBaseTransport(useHTTP2)
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		// Check if we should bypass proxy
 		host, _, _ := net.SplitHostPort(addr)

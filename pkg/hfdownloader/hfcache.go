@@ -1,6 +1,7 @@
 package hfdownloader
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -395,13 +396,20 @@ func (r *RepoDir) CreateSnapshot(commit string, files []SnapshotFile) error {
 // entirely, leaving files only as blobs/{sha256} that neither Python nor
 // users could find.
 func (r *RepoDir) createSnapshotSymlink(commit, relativePath, sha256 string) error {
+	return r.createSnapshotSymlinkCtx(context.Background(), commit, relativePath, sha256)
+}
+
+// createSnapshotSymlinkCtx is createSnapshotSymlink with a context so the
+// copy fallback (used when the cache filesystem supports neither symlinks nor
+// hardlinks) stops promptly when the download is canceled.
+func (r *RepoDir) createSnapshotSymlinkCtx(ctx context.Context, commit, relativePath, sha256 string) error {
 	linkPath := filepath.Join(r.SnapshotDir(commit), filepath.FromSlash(relativePath))
 	blobPath := r.BlobPath(sha256)
 	target, err := filepath.Rel(filepath.Dir(linkPath), blobPath)
 	if err != nil {
 		return fmt.Errorf("calculate relative path: %w", err)
 	}
-	if _, err := placeLink(blobPath, linkPath, target, r.cache.Root, r.cache.LinkMode); err != nil {
+	if _, err := placeLinkCtx(ctx, blobPath, linkPath, target, r.cache.Root, r.cache.LinkMode); err != nil {
 		return err
 	}
 	return nil

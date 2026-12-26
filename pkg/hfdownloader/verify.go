@@ -130,6 +130,13 @@ func checkSize(path string, expected int64, relPath string) error {
 // shouldSkipLocal checks if a file already exists and matches expected hash/size.
 // Returns (skip, reason, error).
 func shouldSkipLocal(it PlanItem, dst string) (bool, string, error) {
+	return shouldSkipLocalCtx(context.Background(), it, dst, nil)
+}
+
+// shouldSkipLocalCtx is shouldSkipLocal with cancellation and hashing progress
+// reporting (bytes hashed so far; may be nil). Hashing a large existing file
+// takes long enough that the UI needs progress while the skip check runs.
+func shouldSkipLocalCtx(ctx context.Context, it PlanItem, dst string, onProgress func(done int64)) (bool, string, error) {
 	fi, err := os.Stat(dst)
 	if err != nil {
 		// no file
@@ -143,7 +150,15 @@ func shouldSkipLocal(it PlanItem, dst string) (bool, string, error) {
 
 	// LFS with known sha: compute and compare
 	if it.LFS && it.SHA256 != "" {
-		if err := verifySHA256(dst, it.SHA256); err == nil {
+		sum, err := computeSHA256Ctx(ctx, dst, onProgress)
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, "", ctx.Err()
+			}
+			// Unreadable/incomplete local file -> re-download.
+			return false, "", nil
+		}
+		if strings.EqualFold(sum, it.SHA256) {
 			return true, "sha256 match", nil
 		}
 		// size matched but sha mismatched -> re-download
