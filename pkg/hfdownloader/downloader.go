@@ -799,6 +799,10 @@ func globEscape(s string) string {
 	return r.Replace(s)
 }
 
+// firstPartWait is how long a multipart download's other parts wait for the
+// first part's answer before starting anyway.
+const firstPartWait = 5 * time.Second
+
 // downloadMultipart downloads a file using multiple parallel range requests.
 func downloadMultipart(ctx context.Context, httpc *http.Client, token string, job Job, cfg Settings, it PlanItem, dst string, emit func(ProgressEvent)) error {
 	// Only probe with HEAD when the plan doesn't carry a size. For LFS files
@@ -837,6 +841,13 @@ func downloadMultipart(ctx context.Context, httpc *http.Client, token string, jo
 	// succeed (permanent HTTP error, or the server ignoring Range).
 	partsCtx, cancelParts := context.WithCancel(ctx)
 	defer cancelParts()
+
+	// One part asks first and the others wait for its answer, so a file the
+	// server refuses (401/403/404) costs one request instead of one per part.
+	var leading atomic.Bool
+	var answeredOnce sync.Once
+	answered := make(chan struct{})
+	markAnswered := func() { answeredOnce.Do(func() { close(answered) }) }
 
 	// Download parts in parallel
 	var wg sync.WaitGroup
@@ -900,6 +911,17 @@ func downloadMultipart(ctx context.Context, httpc *http.Client, token string, jo
 				return
 			}
 
+			if leading.CompareAndSwap(false, true) {
+				defer markAnswered()
+			} else {
+				select {
+				case <-answered:
+				case <-time.After(firstPartWait): // don't let one slow request hold up the rest
+				case <-partsCtx.Done():
+					return
+				}
+			}
+
 			retry := newRetry(cfg)
 			var lastErr error
 
@@ -943,6 +965,7 @@ func downloadMultipart(ctx context.Context, httpc *http.Client, token string, jo
 					}
 					lastErr = apiErr
 				} else {
+					markAnswered()
 					guard := newStallGuard(rs.Body, stall, cancelAttempt)
 					// Never write past this part's range, even if the server
 					// sends more than was asked for.
@@ -964,6 +987,7 @@ func downloadMultipart(ctx context.Context, httpc *http.Client, token string, jo
 				if partsCtx.Err() != nil {
 					return
 				}
+				markAnswered() // a temporary error: the other parts may do better
 
 				if attempt < cfg.Retries {
 					emit(ProgressEvent{Event: "retry", Path: it.RelativePath, Attempt: attempt + 1, Message: lastErr.Error()})

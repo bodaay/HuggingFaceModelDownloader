@@ -129,6 +129,7 @@ The `download` subcommand is required: `hfdownloader owner/name` fails with
 | `--connections` | `-c` | int | `8` | Connections per file |
 | `--max-active` | | int | `3` | Max concurrent downloads |
 | `--multipart-threshold` | | string | `32MiB` | Min size for multipart |
+| `--http2` | | bool | config `http2`, else `false` | Send all requests over one shared HTTP/2 connection. By default each range request gets its own HTTP/1.1 connection, which is faster because the Hub's CDN limits speed per connection |
 
 #### Reliability
 

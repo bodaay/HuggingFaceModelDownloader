@@ -105,6 +105,73 @@ func TestDownload_PermanentStatusFailsFast(t *testing.T) {
 	}
 }
 
+// TestDownloadMultipart_RefusedOnResume: with the first parts already on disk,
+// a refused file still costs one request, and the finished parts are kept.
+func TestDownloadMultipart_RefusedOnResume(t *testing.T) {
+	var reqs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqs.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "file.bin")
+	if err := prepareMultipartLayout(dst, 4, 40000); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := os.WriteFile(fmt.Sprintf("%s.part-%02d", dst, i), make([]byte, 10000), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := Settings{Concurrency: 4, Retries: 4, BackoffInitial: "1ms"}
+	it := PlanItem{RelativePath: "file.bin", URL: srv.URL + "/f", Size: 40000, AcceptRanges: true}
+	err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {})
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Errorf("err = %v, want errors.Is ErrUnauthorized", err)
+	}
+	if n := reqs.Load(); n != 1 {
+		t.Errorf("%d requests, want 1", n)
+	}
+	if fi, err := os.Stat(dst + ".part-01"); err != nil || fi.Size() != 10000 {
+		t.Errorf("finished part lost: %v", err)
+	}
+}
+
+// TestDownloadMultipart_OthersStartAfterTemporaryError: a temporary error on
+// the first request must not hold the other parts back while it backs off.
+func TestDownloadMultipart_OthersStartAfterTemporaryError(t *testing.T) {
+	full := testPayload(40000)
+	var mu sync.Mutex
+	var ranges []string // Range headers in the order they arrived
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ranges = append(ranges, r.Header.Get("Range"))
+		first := len(ranges) == 1
+		mu.Unlock()
+		if first {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(full))
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "file.bin")
+	cfg := Settings{Concurrency: 4, Retries: 4, BackoffInitial: "300ms"}
+	it := PlanItem{RelativePath: "file.bin", URL: srv.URL + "/f", Size: 40000, AcceptRanges: true}
+	if err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dst); !bytes.Equal(got, full) {
+		t.Error("downloaded file differs")
+	}
+	// The first part's retry comes last, after the three other parts.
+	if len(ranges) != 5 || ranges[4] != ranges[0] {
+		t.Errorf("requests = %q, want the first part's retry after the other three", ranges)
+	}
+}
+
 // TestDownloadMultipart_FallsBackWhenRangeIgnored: a server that answers part
 // requests with 200 must not fail the download; it falls back to one stream.
 func TestDownloadMultipart_FallsBackWhenRangeIgnored(t *testing.T) {
