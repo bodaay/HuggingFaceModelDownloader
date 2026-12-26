@@ -90,7 +90,7 @@ Check server status.
 ```json
 {
   "status": "ok",
-  "version": "3.3.0",
+  "version": "3.4.0",
   "time": "2024-01-15T10:30:00Z"
 }
 ```
@@ -1056,7 +1056,7 @@ Sent immediately upon connection.
   "type": "init",
   "data": {
     "jobs": [ /* all current jobs */ ],
-    "version": "3.3.0"
+    "version": "3.4.0"
   }
 }
 ```

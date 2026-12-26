@@ -386,40 +386,26 @@ run_local_build() {
 update_version_files() {
     print_section "📄 Updating Version Files"
 
-    # Update VERSION file
     echo "$NEW_VERSION" > VERSION
-    print_success "Updated VERSION file"
+    print_success "Updated VERSION"
 
-    # Update version in api.go (server health endpoint)
-    local api_file="internal/server/api.go"
-    if [ -f "$api_file" ]; then
-        if grep -q '"version":' "$api_file"; then
-            # Match pattern like: "version": "2.3.3",
-            sed -i.bak 's/"version": *"[0-9.]*"/"version": "'"$NEW_VERSION"'"/' "$api_file"
-            rm -f "$api_file.bak"
-            print_success "Updated version in $api_file"
-        fi
-    fi
+    # Each of these must change, or a release goes out saying the old version.
+    # The Docker image takes its version from main.go.
+    replace_version cmd/hfdownloader/main.go 's/^var Version = "[^"]*"/var Version = "'"$NEW_VERSION"'"/'
+    replace_version docs/CLI.md 's/^# (hfdownloader )?[0-9]+\.[0-9]+\.[0-9]+$/# \1'"$NEW_VERSION"'/'
+    replace_version docs/API.md 's/"version": "[0-9]+\.[0-9]+\.[0-9]+"/"version": "'"$NEW_VERSION"'"/'
+}
 
-    # Update version in docs if present
-    local docs_file="docs/CLI.md"
-    if [ -f "$docs_file" ]; then
-        # Update any version references in docs
-        if grep -q "hfdownloader v[0-9]" "$docs_file"; then
-            sed -i.bak "s/hfdownloader v[0-9][0-9.]*[0-9]/hfdownloader v$NEW_VERSION/g" "$docs_file"
-            rm -f "$docs_file.bak"
-            print_success "Updated version in $docs_file"
-        fi
+# replace_version FILE SED_EXPRESSION: edits the file and stops the release if
+# the new version isn't in it afterwards.
+replace_version() {
+    sed -E -i.bak "$2" "$1"
+    rm -f "$1.bak"
+    if ! grep -qF "$NEW_VERSION" "$1"; then
+        print_error "No version to update in $1: fix release.sh, then release again"
+        exit 1
     fi
-
-    # Update README if it has version badge or reference
-    if [ -f "README.md" ]; then
-        if grep -q "version-[0-9]" "README.md"; then
-            sed -i.bak "s/version-[0-9][0-9.]*[0-9]-/version-$NEW_VERSION-/g" "README.md"
-            rm -f "README.md.bak"
-            print_success "Updated version badge in README.md"
-        fi
-    fi
+    print_success "Updated $1"
 }
 
 # =============================================================================
