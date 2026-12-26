@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
+	"github.com/bodaay/HuggingFaceModelDownloader/internal/server"
 	"github.com/bodaay/HuggingFaceModelDownloader/pkg/hfdownloader"
 )
 
@@ -54,7 +56,8 @@ func newConfigInitCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Create a default configuration file",
-		Long: `Creates a default configuration file at ~/.config/hfdownloader.json (or .yaml)
+		Long: `Creates a default configuration file at ~/.config/hfdownloader.json (or .yaml),
+or at the path given with --config
 
 The configuration file sets default values for all command flags.
 CLI flags always override config file values.`,
@@ -70,6 +73,12 @@ CLI flags always override config file values.`,
 				ext = ".yaml"
 			}
 			configPath := filepath.Join(configDir, "hfdownloader"+ext)
+			if given, _ := cmd.Flags().GetString("config"); given != "" {
+				configPath = server.ConfigPath()
+				configDir = filepath.Dir(configPath)
+				ext = strings.ToLower(filepath.Ext(configPath))
+				useYAML = ext == ".yaml" || ext == ".yml"
+			}
 
 			// Check if file exists
 			if _, err := os.Stat(configPath); err == nil && !force {
@@ -119,8 +128,7 @@ func newConfigShowCmd() *cobra.Command {
 		Use:   "show",
 		Short: "Show current configuration",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			home, _ := os.UserHomeDir()
-			configPath := filepath.Join(home, ".config", "hfdownloader.json")
+			configPath := server.ConfigPath()
 
 			if _, err := os.Stat(configPath); err != nil {
 				fmt.Println("No config file found.")
@@ -146,9 +154,7 @@ func newConfigPathCmd() *cobra.Command {
 		Use:   "path",
 		Short: "Print the config file path",
 		Run: func(cmd *cobra.Command, args []string) {
-			home, _ := os.UserHomeDir()
-			configPath := filepath.Join(home, ".config", "hfdownloader.json")
-			fmt.Println(configPath)
+			fmt.Println(server.ConfigPath())
 		},
 	}
 }

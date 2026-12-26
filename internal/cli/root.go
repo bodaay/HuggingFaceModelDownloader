@@ -47,6 +47,9 @@ func Execute(version string) error {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       version,
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			return useConfigFlag(cmd, ro)
+		},
 	}
 
 	// Global flags
@@ -374,27 +377,34 @@ func buildCommandString(cmd *cobra.Command, job hfdownloader.Job, cfg hfdownload
 	return strings.Join(parts, " ")
 }
 
+// useConfigFlag makes the file given with --config the one every command reads
+// and saves to. The file must exist, except for the commands that can create it:
+// "config init", and "serve" when settings are saved in the web UI.
+func useConfigFlag(cmd *cobra.Command, ro *RootOpts) error {
+	if ro.Config == "" {
+		return nil
+	}
+	path, err := filepath.Abs(ro.Config)
+	if err != nil {
+		return fmt.Errorf("--config: %w", err)
+	}
+	fi, err := os.Stat(path)
+	switch {
+	case err == nil && fi.IsDir():
+		return fmt.Errorf("--config: %s is a folder; give the file, e.g. %s", path, filepath.Join(path, "hfdownloader.json"))
+	case os.IsNotExist(err) && (cmd.Name() == "serve" || cmd.Name() == "init"):
+	case err != nil:
+		return fmt.Errorf("--config: %w", err)
+	}
+	ro.Config = path
+	server.SetConfigPath(path)
+	return nil
+}
+
 // loadConfigMap loads the config file and returns it as a map.
 // Returns nil if no config file exists.
 func loadConfigMap() map[string]any {
-	home, _ := os.UserHomeDir()
-	// Try JSON first, then YAML
-	jsonPath := filepath.Join(home, ".config", "hfdownloader.json")
-	yamlPath := filepath.Join(home, ".config", "hfdownloader.yaml")
-	ymlPath := filepath.Join(home, ".config", "hfdownloader.yml")
-
-	var path string
-	if _, err := os.Stat(jsonPath); err == nil {
-		path = jsonPath
-	} else if _, err := os.Stat(yamlPath); err == nil {
-		path = yamlPath
-	} else if _, err := os.Stat(ymlPath); err == nil {
-		path = ymlPath
-	}
-	if path == "" {
-		return nil
-	}
-
+	path := server.ConfigPath()
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil
@@ -418,22 +428,10 @@ func loadConfigMap() map[string]any {
 func applySettingsDefaults(cmd *cobra.Command, ro *RootOpts, dst *hfdownloader.Settings) error {
 	path := ro.Config
 	if path == "" {
-		home, _ := os.UserHomeDir()
-		// Try JSON first, then YAML
-		jsonPath := filepath.Join(home, ".config", "hfdownloader.json")
-		yamlPath := filepath.Join(home, ".config", "hfdownloader.yaml")
-		ymlPath := filepath.Join(home, ".config", "hfdownloader.yml")
-
-		if _, err := os.Stat(jsonPath); err == nil {
-			path = jsonPath
-		} else if _, err := os.Stat(yamlPath); err == nil {
-			path = yamlPath
-		} else if _, err := os.Stat(ymlPath); err == nil {
-			path = ymlPath
+		path = server.ConfigPath()
+		if _, err := os.Stat(path); err != nil {
+			return nil // no config file
 		}
-	}
-	if path == "" {
-		return nil
 	}
 
 	b, err := os.ReadFile(path)

@@ -55,6 +55,7 @@ Examples:
   hfdownloader serve --port 3000                  # Custom port
   hfdownloader serve --auth-user admin --auth-pass secret  # With authentication
   hfdownloader serve --endpoint https://hf-mirror.com      # Use mirror
+  hfdownloader serve --config ./hfdownloader.json          # Read and save settings here
   hfdownloader serve --allow-origin https://hfd.example.com # Behind a reverse proxy
 
 Browser requests from other origins (other websites) are rejected; the web UI
@@ -79,7 +80,15 @@ web app on a different origin needs to call the API.`,
 
 			// Apply config file settings first (for values not set by CLI)
 			if err := server.ApplyConfigToServer(&cfg); err != nil {
+				if ro.Config != "" {
+					return fmt.Errorf("--config %s: %w", ro.Config, err)
+				}
 				fmt.Fprintf(os.Stderr, "Warning: could not load config file: %v\n", err)
+			}
+			if ro.Config != "" {
+				if _, err := os.Stat(ro.Config); os.IsNotExist(err) {
+					fmt.Fprintf(os.Stderr, "Note: %s doesn't exist yet; saving settings in the web UI creates it\n", ro.Config)
+				}
 			}
 			if _, err := hfdownloader.ParseLinkMode(cfg.LinkMode); err != nil {
 				return err

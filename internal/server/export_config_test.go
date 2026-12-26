@@ -95,3 +95,44 @@ func TestCacheExport_WritesUnderExportDir(t *testing.T) {
 		t.Errorf("traversal repo id: status %d", w.Code)
 	}
 }
+
+// serve ignored --config: it read the default file and saved the web UI's
+// settings there too (github issue #101).
+func TestSetConfigPath_ReadsAndSavesThere(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	def := ConfigPath()
+	os.MkdirAll(filepath.Dir(def), 0o755)
+	os.WriteFile(def, []byte(`{"connections": 4}`), 0o644)
+
+	path := filepath.Join(t.TempDir(), "drive", "hfd.yaml")
+	SetConfigPath(path)
+	t.Cleanup(func() { SetConfigPath("") })
+
+	// A file that doesn't exist yet: no settings, and nothing from the default file.
+	var cfg Config
+	if err := ApplyConfigToServer(&cfg); err != nil || cfg.Concurrency != 0 {
+		t.Fatalf("missing file: connections = %d, err = %v; want 0, nil", cfg.Concurrency, err)
+	}
+
+	srv := newTestServer()
+	w := httptest.NewRecorder()
+	srv.handleUpdateSettings(w, httptest.NewRequest("POST", "/api/settings", bytes.NewBufferString(`{"connections": 12}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	if err := ApplyConfigToServer(&cfg); err != nil || cfg.Concurrency != 12 {
+		t.Errorf("after saving: connections = %d, err = %v; want 12, nil", cfg.Concurrency, err)
+	}
+	if data, _ := os.ReadFile(def); string(data) != `{"connections": 4}` {
+		t.Errorf("default file was changed: %s", data)
+	}
+
+	w = httptest.NewRecorder()
+	srv.handleGetSettings(w, httptest.NewRequest("GET", "/api/settings", nil))
+	var got SettingsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.ConfigFile != path {
+		t.Errorf("configFile = %q, err = %v; want %q", got.ConfigFile, err, path)
+	}
+}

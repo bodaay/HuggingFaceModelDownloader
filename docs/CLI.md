@@ -79,7 +79,7 @@ These flags work with all commands:
 | `--json` | | bool | `false` | Emit machine-readable JSON events |
 | `--quiet` | `-q` | bool | `false` | Minimal output |
 | `--verbose` | `-v` | bool | `false` | Debug output |
-| `--config` | | string | | Path to config file (JSON/YAML) |
+| `--config` | | string | | Config file to use instead of the one in `~/.config` (JSON/YAML), see [Configuration File](#configuration-file) |
 | `--log-file` | | string | | Write logs to file |
 | `--log-level` | | string | `info` | Log level: debug, info, warn, error |
 | `--version` | | bool | `false` | Print the version (root command only) |
@@ -279,7 +279,7 @@ hfdownloader serve [flags]
 | `--datasets-dir` | | string | `./Datasets` | Legacy datasets directory |
 
 Flags not given on the command line fall back to the config file
-(`~/.config/hfdownloader.json`/`.yaml`), then to the defaults above. The server
+(`--config`, else `~/.config/hfdownloader.json`/`.yaml`), then to the defaults above. The server
 runs one download job (repo) at a time; additional jobs wait as `queued`.
 
 #### Examples
@@ -896,6 +896,7 @@ hfdownloader config init [flags]
 hfdownloader config init
 hfdownloader config init --yaml
 hfdownloader config init -f
+hfdownloader config init --config /mnt/usb/hfdownloader.json
 ```
 
 ##### config show
@@ -916,7 +917,7 @@ hfdownloader config path
 ```
 
 Prints the first of `hfdownloader.json`, `.yaml`, `.yml` that exists in
-`~/.config/`, or the JSON path if none does.
+`~/.config/`, or the JSON path if none does; with `--config`, that path.
 
 #### Default Configuration
 
@@ -992,10 +993,18 @@ export NO_PROXY=localhost,.internal.com
 ## Configuration File
 
 Configuration is loaded from the first of:
-1. `--config` flag path (honored by `download` only)
+1. `--config` flag path (every command; the web UI saves its settings there too)
 2. `~/.config/hfdownloader.json`
 3. `~/.config/hfdownloader.yaml`
 4. `~/.config/hfdownloader.yml`
+
+The `--config` file must exist, except for `config init` and `serve`, which
+create it (`serve` when settings are saved in the web UI). To keep settings on
+an external drive:
+
+```bash
+hfdownloader serve --config /mnt/usb/hfdownloader.json
+```
 
 Command-line flags always win over the file. Besides the keys below, the file
 may hold `cache-dir`, `stall-timeout`, `link-mode` and (for `serve`)

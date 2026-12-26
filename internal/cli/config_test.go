@@ -10,6 +10,10 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/spf13/cobra"
+
+	"github.com/bodaay/HuggingFaceModelDownloader/internal/server"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -206,5 +210,39 @@ func TestLoadConfigMap_InvalidYAML(t *testing.T) {
 	cfg := loadConfigMap()
 	if cfg != nil {
 		t.Errorf("loadConfigMap() = %v, want nil for invalid YAML", cfg)
+	}
+}
+
+func TestUseConfigFlag(t *testing.T) {
+	t.Cleanup(func() { server.SetConfigPath("") })
+	dir := t.TempDir()
+	file := filepath.Join(dir, "hfd.json")
+	if err := os.WriteFile(file, []byte(`{"cache-dir": "/data/hf"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "none.json")
+
+	for _, tt := range []struct {
+		command, config string
+		wantErr         bool
+	}{
+		{"list", file, false},
+		{"list", missing, true}, // a typo must not fall back to the default file silently
+		{"list", dir, true},
+		{"serve", missing, false}, // created when settings are saved
+		{"serve", dir, true},
+		{"init", missing, false},
+	} {
+		err := useConfigFlag(&cobra.Command{Use: tt.command}, &RootOpts{Config: tt.config})
+		if (err != nil) != tt.wantErr {
+			t.Errorf("%s --config %s: err = %v, want error: %v", tt.command, tt.config, err, tt.wantErr)
+		}
+	}
+
+	if err := useConfigFlag(&cobra.Command{Use: "list"}, &RootOpts{Config: file}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg := loadConfigMap(); cfg["cache-dir"] != "/data/hf" {
+		t.Errorf("loadConfigMap() = %v, want the --config file", cfg)
 	}
 }

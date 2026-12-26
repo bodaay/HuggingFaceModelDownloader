@@ -45,9 +45,21 @@ type ProxyConfig struct {
 
 var configMu sync.Mutex
 
-// ConfigPath returns the path to the config file.
-// Checks in order: hfdownloader.json, hfdownloader.yaml, hfdownloader.yml
+// configPathOverride is the file given with --config; empty = the default one.
+var configPathOverride string
+
+// SetConfigPath makes path the config file, for reading and for saving
+// settings. Call it at startup, before anything uses the config; "" goes back
+// to the default file.
+func SetConfigPath(path string) { configPathOverride = path }
+
+// ConfigPath returns the path to the config file: the one set with
+// SetConfigPath, else the first that exists of hfdownloader.json,
+// hfdownloader.yaml and hfdownloader.yml in ~/.config (the JSON path if none).
 func ConfigPath() string {
+	if configPathOverride != "" {
+		return configPathOverride
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
