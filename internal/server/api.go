@@ -60,6 +60,7 @@ type SettingsResponse struct {
 	MaxActive          int    `json:"maxActive"`
 	MultipartThreshold string `json:"multipartThreshold"`
 	Verify             string `json:"verify"`
+	VerifyWhileJoining bool   `json:"verifyWhileJoining"`
 	Retries            int    `json:"retries"`
 	Endpoint           string `json:"endpoint,omitempty"`
 	// StorageMode is "local" when the server writes real files into LocalDir,
@@ -412,6 +413,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		MaxActive:          cfg.MaxActive,
 		MultipartThreshold: cfg.MultipartThreshold,
 		Verify:             cfg.Verify,
+		VerifyWhileJoining: !cfg.VerifyAfterJoining,
 		Retries:            cfg.Retries,
 		Endpoint:           cfg.Endpoint,
 		StorageMode:        storageMode,
@@ -445,6 +447,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		MaxActive          *int    `json:"maxActive,omitempty"`
 		MultipartThreshold *string `json:"multipartThreshold,omitempty"`
 		Verify             *string `json:"verify,omitempty"`
+		VerifyWhileJoining *bool   `json:"verifyWhileJoining,omitempty"`
 		Retries            *int    `json:"retries,omitempty"`
 		Endpoint           *string `json:"endpoint,omitempty"`
 		// Proxy settings
@@ -500,6 +503,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Verify != nil && *req.Verify != "" {
 		s.config.Verify = *req.Verify
+	}
+	if req.VerifyWhileJoining != nil {
+		s.config.VerifyAfterJoining = !*req.VerifyWhileJoining
 	}
 	if req.Retries != nil && *req.Retries >= 0 { // 0 = no retries (validated above)
 		s.config.Retries = *req.Retries
@@ -558,14 +564,15 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return v
 	}
 	updates := map[string]any{
-		"token":               orNil(updated.Token, updated.Token == ""),
-		"connections":         orNil(updated.Concurrency, updated.Concurrency == 0),
-		"max-active":          orNil(updated.MaxActive, updated.MaxActive == 0),
-		"multipart-threshold": orNil(updated.MultipartThreshold, updated.MultipartThreshold == ""),
-		"verify":              orNil(updated.Verify, updated.Verify == ""),
-		"retries":             orNil(updated.Retries, updated.Retries == 0),
-		"endpoint":            orNil(updated.Endpoint, updated.Endpoint == ""),
-		"proxy":               nil,
+		"token":                orNil(updated.Token, updated.Token == ""),
+		"connections":          orNil(updated.Concurrency, updated.Concurrency == 0),
+		"max-active":           orNil(updated.MaxActive, updated.MaxActive == 0),
+		"multipart-threshold":  orNil(updated.MultipartThreshold, updated.MultipartThreshold == ""),
+		"verify":               orNil(updated.Verify, updated.Verify == ""),
+		"verify-while-joining": !updated.VerifyAfterJoining,
+		"retries":              orNil(updated.Retries, updated.Retries == 0),
+		"endpoint":             orNil(updated.Endpoint, updated.Endpoint == ""),
+		"proxy":                nil,
 	}
 	if updated.Proxy != nil {
 		updates["proxy"] = &ProxyConfig{

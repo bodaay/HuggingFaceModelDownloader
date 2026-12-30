@@ -95,6 +95,8 @@ func Execute(version string) error {
 	return nil
 }
 
+const verifyWhileJoiningUsage = "Check a large file's SHA256 while joining its parts, so the disk reads it once instead of twice; =false joins first, then reads the finished file back to check it (slower, for a disk you don't trust)"
+
 func newDownloadCmd(ctx context.Context, ro *RootOpts) *cobra.Command {
 	job := &hfdownloader.Job{}
 	cfg := &hfdownloader.Settings{}
@@ -103,6 +105,7 @@ func newDownloadCmd(ctx context.Context, ro *RootOpts) *cobra.Command {
 	var legacy bool
 	var legacyOutput string
 	var localDir string
+	var verifyWhileJoining bool
 
 	// Proxy settings
 	var proxyURL string
@@ -115,6 +118,7 @@ func newDownloadCmd(ctx context.Context, ro *RootOpts) *cobra.Command {
 		Short: "Download a model or dataset from the Hugging Face Hub",
 		Args:  cobra.MaximumNArgs(1),
 		PreRunE: func(cmd *cobra.Command, args []string) error {
+			cfg.VerifyAfterJoining = !verifyWhileJoining
 			return applySettingsDefaults(cmd, ro, cfg)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -186,6 +190,7 @@ func newDownloadCmd(ctx context.Context, ro *RootOpts) *cobra.Command {
 	cmd.Flags().IntVar(&cfg.MaxActiveDownloads, "max-active", 3, "Maximum number of files downloading at once")
 	cmd.Flags().StringVar(&cfg.MultipartThreshold, "multipart-threshold", "32MiB", "Use multipart/range downloads only for files >= this size")
 	cmd.Flags().StringVar(&cfg.Verify, "verify", "size", "Verification for non-LFS files: none|size|etag|sha256")
+	cmd.Flags().BoolVar(&verifyWhileJoining, "verify-while-joining", true, verifyWhileJoiningUsage)
 	cmd.Flags().IntVar(&cfg.Retries, "retries", 4, "Max retry attempts per HTTP request/part")
 	cmd.Flags().StringVar(&cfg.BackoffInitial, "backoff-initial", "400ms", "Initial retry backoff duration")
 	cmd.Flags().StringVar(&cfg.BackoffMax, "backoff-max", "10s", "Maximum retry backoff duration")
@@ -490,6 +495,11 @@ func applySettingsDefaults(cmd *cobra.Command, ro *RootOpts, dst *hfdownloader.S
 			dst.HTTP2 = v
 		}
 	}
+	if !cmd.Flags().Changed("verify-while-joining") {
+		if v, ok := cfg["verify-while-joining"].(bool); ok {
+			dst.VerifyAfterJoining = !v
+		}
+	}
 
 	if !cmd.Flags().Changed("token") && os.Getenv("HF_TOKEN") == "" {
 		if v, ok := cfg["token"]; ok && v != nil {
@@ -576,6 +586,8 @@ func cliProgress(ro *RootOpts, job hfdownloader.Job) hfdownloader.ProgressFunc {
 				verb := "assembling"
 				if ev.Event == "file_verify" {
 					verb = "verifying"
+				} else if ev.Message == "verifying" {
+					verb = "assembling and verifying"
 				}
 				fmt.Printf("%s: %s\n", verb, ev.Path)
 			}

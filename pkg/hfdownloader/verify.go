@@ -108,6 +108,11 @@ func checkSHA256(ctx context.Context, path, expected, relPath, method string, on
 	if err != nil {
 		return err
 	}
+	return compareSHA256(sum, expected, relPath, method)
+}
+
+// compareSHA256 is checkSHA256 for a hash that is already computed.
+func compareSHA256(sum, expected, relPath, method string) error {
 	if !strings.EqualFold(sum, expected) {
 		return &VerificationError{Path: relPath, Expected: expected, Actual: sum, Method: method}
 	}

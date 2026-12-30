@@ -169,6 +169,18 @@ type Settings struct {
 	//     check (so neither mode is ever a silent no-op).
 	Verify string
 
+	// VerifyAfterJoining turns off checking a multipart file while its parts
+	// are joined. By default (false) the SHA-256 is computed from the same
+	// bytes that are written to the finished file, so a large file is read
+	// once after downloading instead of twice; on hard drives, and for files
+	// bigger than the free memory, that saves the most.
+	//
+	// Set it to true to join first and then read the finished file back and
+	// check that. It takes longer, but it can catch a disk that stored the
+	// data wrongly (as long as the system reads the file from the disk and not
+	// from its memory cache). Either way every multipart file is verified.
+	VerifyAfterJoining bool
+
 	// Retries is the maximum number of retry attempts per HTTP request.
 	// Each retry uses exponential backoff with jitter.
 	// If <= 0, defaults to 4.
@@ -299,6 +311,8 @@ type ProgressEvent struct {
 
 	// Message contains additional context or error details.
 	// For "file_done" events, may contain "skip (reason)" if skipped.
+	// For "file_assemble" events, it is "verifying" when the file's SHA-256 is
+	// checked in the same pass; no "file_verify" events follow then.
 	Message string `json:"message,omitempty"`
 
 	// IsLFS indicates whether this file is stored in Git LFS.

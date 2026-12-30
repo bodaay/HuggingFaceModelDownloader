@@ -209,6 +209,18 @@ hfdownloader download owner/repo -c 16 --max-active 8
 | `-E, --exclude` | | Exclude patterns |
 | `-b, --revision` | main | Branch, tag, or commit |
 
+### On a Hard Drive
+
+```bash
+# Finish each file (download, join, check) before starting the next
+hfdownloader download owner/repo --max-active 1
+```
+
+Large files are checked while their parts are joined, so the disk reads them once
+instead of twice. If you don't trust the disk, `--verify-while-joining=false`
+reads the finished file back and checks that instead
+([details](docs/CLI.md#checking-large-files-while-joining-them)).
+
 ---
 
 ## Storage Modes

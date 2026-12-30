@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"os"
@@ -352,8 +353,9 @@ LOOP:
 
 			// Choose single/multipart path
 			var dlErr error
+			var joinedSHA string // SHA256 computed while joining the parts, if it was
 			if it.Size >= thresholdBytes && it.AcceptRanges {
-				dlErr = downloadMultipart(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst, emit)
+				joinedSHA, dlErr = downloadMultipart(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst, emit)
 			} else {
 				dlErr = downloadSingle(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst, emit)
 			}
@@ -371,10 +373,18 @@ LOOP:
 			// is the strongest available check and catches same-size byte flips
 			// that a size check cannot. Files without a known hash fall back to
 			// the configured mode.
-			verifyProgress := func(done int64) {
-				emit(ProgressEvent{Event: "file_verify", Path: finalRel, Downloaded: done, Total: it.Size})
+			//
+			// A file whose hash was computed while its parts were joined only
+			// needs the comparison, not a second read of the whole file.
+			var verr error
+			if joinedSHA != "" {
+				verr = compareSHA256(joinedSHA, it.SHA256, finalRel, "sha256")
+			} else {
+				verr = verifyDownloadedProgress(fileCtx, httpc, cfg, itForIO, it, dst, finalRel, func(done int64) {
+					emit(ProgressEvent{Event: "file_verify", Path: finalRel, Downloaded: done, Total: it.Size})
+				})
 			}
-			if verr := verifyDownloadedProgress(fileCtx, httpc, cfg, itForIO, it, dst, finalRel, verifyProgress); verr != nil {
+			if verr != nil {
 				// A file that failed verification is corrupt: remove it so it
 				// isn't left consuming disk space (the next run re-downloads).
 				var ve *VerificationError
@@ -804,7 +814,12 @@ func globEscape(s string) string {
 const firstPartWait = 5 * time.Second
 
 // downloadMultipart downloads a file using multiple parallel range requests.
-func downloadMultipart(ctx context.Context, httpc *http.Client, token string, job Job, cfg Settings, it PlanItem, dst string, emit func(ProgressEvent)) error {
+//
+// When the file's SHA256 is known it returns the one computed while joining the
+// parts, for the caller to compare. It returns "" when nothing was computed
+// (cfg.VerifyAfterJoining, no known hash, or a fallback to a single stream):
+// then the finished file still has to be verified.
+func downloadMultipart(ctx context.Context, httpc *http.Client, token string, job Job, cfg Settings, it PlanItem, dst string, emit func(ProgressEvent)) (string, error) {
 	// Only probe with HEAD when the plan doesn't carry a size. For LFS files
 	// the size is already known, and an extra HEAD here used to make flaky
 	// CDN connections fail the whole file without any retry; the range
@@ -812,12 +827,12 @@ func downloadMultipart(ctx context.Context, httpc *http.Client, token string, jo
 	if it.Size == 0 {
 		n, err := multipartHead(ctx, httpc, token, cfg, it, emit)
 		if err != nil {
-			return err
+			return "", err
 		}
 		it.Size = n
 	}
 	if it.Size == 0 {
-		return downloadSingle(ctx, httpc, token, job, cfg, it, dst, emit)
+		return "", downloadSingle(ctx, httpc, token, job, cfg, it, dst, emit)
 	}
 
 	// Plan parts
@@ -833,7 +848,7 @@ func downloadMultipart(ctx context.Context, httpc *http.Client, token string, jo
 		tmpParts[i] = fmt.Sprintf("%s.part-%02d", dst, i)
 	}
 	if err := prepareMultipartLayout(dst, n, it.Size); err != nil {
-		return err
+		return "", err
 	}
 	stall := stallTimeout(cfg)
 
@@ -1059,7 +1074,7 @@ func downloadMultipart(ctx context.Context, httpc *http.Client, token string, jo
 	// assembly loop from stitching an incomplete part set into a corrupt
 	// final file and deleting the partial bytes the next resume needs.
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return "", ctx.Err()
 	}
 
 	close(errCh)
@@ -1068,7 +1083,7 @@ func downloadMultipart(ctx context.Context, httpc *http.Client, token string, jo
 		if errors.Is(e, errRangeIgnored) {
 			// Ranges don't work here; download the file as one stream.
 			removeMultipartParts(dst)
-			return downloadSingle(ctx, httpc, token, job, cfg, it, dst, emit)
+			return "", downloadSingle(ctx, httpc, token, job, cfg, it, dst, emit)
 		}
 		if partErr == nil {
 			partErr = e
@@ -1078,7 +1093,7 @@ func downloadMultipart(ctx context.Context, httpc *http.Client, token string, jo
 		if partsBytes(tmpParts) == 0 {
 			removeMultipartParts(dst) // nothing worth keeping for a resume
 		}
-		return partErr
+		return "", partErr
 	}
 
 	// Emit one explicit full-progress reading so the caller's last observed
@@ -1089,29 +1104,42 @@ func downloadMultipart(ctx context.Context, httpc *http.Client, token string, jo
 	// Assemble parts. For a multi-GB file this is a long disk-bound phase, so
 	// report progress (otherwise the file looks stuck at 100%, github #88)
 	// and stop promptly on cancellation, leaving the parts for a resume.
+	var h hash.Hash
+	message := ""
+	if it.SHA256 != "" && !cfg.VerifyAfterJoining {
+		h = sha256.New()
+		message = "verifying"
+	}
 	assembled := dst + ".part"
-	if err := assembleParts(ctx, assembled, tmpParts, func(done int64) {
-		emit(ProgressEvent{Event: "file_assemble", Path: it.RelativePath, Downloaded: done, Total: it.Size})
+	if err := assembleParts(ctx, assembled, tmpParts, h, func(done int64) {
+		emit(ProgressEvent{Event: "file_assemble", Path: it.RelativePath, Downloaded: done, Total: it.Size, Message: message})
 	}); err != nil {
 		_ = os.Remove(assembled)
-		return err
+		return "", err
 	}
 
 	if err := os.Rename(assembled, dst); err != nil {
-		return err
+		return "", err
 	}
 
 	removeMultipartParts(dst)
 
-	return nil
+	if h == nil {
+		return "", nil
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // assembleParts concatenates parts in order into out, reporting cumulative
-// bytes written through onProgress.
-func assembleParts(ctx context.Context, out string, parts []string, onProgress func(done int64)) error {
+// bytes written through onProgress. A non-nil h is fed the same bytes.
+func assembleParts(ctx context.Context, out string, parts []string, h hash.Hash, onProgress func(done int64)) error {
 	f, err := os.Create(out)
 	if err != nil {
 		return err
+	}
+	var w io.Writer = f
+	if h != nil {
+		w = io.MultiWriter(f, h)
 	}
 	var base int64
 	for _, p := range parts {
@@ -1120,7 +1148,7 @@ func assembleParts(ctx context.Context, out string, parts []string, onProgress f
 			f.Close()
 			return err
 		}
-		n, err := copyCtx(ctx, f, in, func(done int64) { onProgress(base + done) })
+		n, err := copyCtx(ctx, w, in, func(done int64) { onProgress(base + done) })
 		in.Close()
 		if err != nil {
 			f.Close()

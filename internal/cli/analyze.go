@@ -221,6 +221,9 @@ func runInteractiveSelector(ctx context.Context, info *smartdl.RepoInfo, ro *Roo
 			if v, ok := cfgFile["verify"].(string); ok && v != "" {
 				cfg.Verify = v
 			}
+			if v, ok := cfgFile["verify-while-joining"].(bool); ok {
+				cfg.VerifyAfterJoining = !v
+			}
 			if v, ok := cfgFile["retries"].(float64); ok && v > 0 {
 				cfg.Retries = int(v)
 			}

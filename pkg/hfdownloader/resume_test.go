@@ -239,7 +239,7 @@ func TestDownloadMultipart_ResumesPartialPart(t *testing.T) {
 	}
 	cfg := Settings{Concurrency: nParts, Retries: 0}
 
-	err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {})
+	_, err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {})
 	if err != nil {
 		t.Fatalf("downloadMultipart: %v", err)
 	}

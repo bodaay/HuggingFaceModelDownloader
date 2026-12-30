@@ -133,7 +133,7 @@ func TestDownloadMultipart_RetriesStalledPart(t *testing.T) {
 	cfg := Settings{Concurrency: 4, Retries: 2, BackoffInitial: "1ms", StallTimeout: "150ms"}
 	rec := &retryRecorder{}
 
-	if err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, rec.emit); err != nil {
+	if _, err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, rec.emit); err != nil {
 		t.Fatalf("downloadMultipart: %v", err)
 	}
 	got, _ := os.ReadFile(dst)
@@ -257,7 +257,7 @@ func TestAssembleParts_StopsOnCancel(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := assembleParts(ctx, filepath.Join(dir, "out"), []string{p}, func(int64) {})
+	err := assembleParts(ctx, filepath.Join(dir, "out"), []string{p}, nil, func(int64) {})
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want context.Canceled", err)
 	}

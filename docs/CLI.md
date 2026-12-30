@@ -142,6 +142,7 @@ The `download` subcommand is required: `hfdownloader owner/name` fails with
 | `--link-mode` | | string | `auto` | How cache entries refer to downloaded data: `auto` (symlink, else hardlink, else copy), `symlink`, `hardlink`, `copy` |
 | `--shards` | | string | | Only these shards of split files, e.g. `1-100` or `1-50,120-185` — download a large model in batches (files that aren't split are unaffected) |
 | `--verify` | | string | `size` | Verification for files **without** a known SHA256: `none`, `size`, `etag`, `sha256` (see below) |
+| `--verify-while-joining` | | bool | `true` | Check a large file while its parts are joined, so the disk reads it once instead of twice. `=false` joins first, then reads the finished file back to check it (see [below](#checking-large-files-while-joining-them)) |
 | `--stale-timeout` | | string | `5m` | Timeout for stale downloads |
 
 #### Output
@@ -162,6 +163,41 @@ which includes every multipart download) is always SHA256-verified, whatever
 For those files, `size` checks the byte count, `etag`/`sha256` fetch the
 server's hash and compare it (falling back to a size check if the server
 exposes none), and `none` skips verification.
+
+##### Checking large files while joining them
+
+A file of at least `--multipart-threshold` is downloaded in several parts. When
+they are all there, they are joined into one file and its SHA256 is checked.
+
+| | `--verify-while-joining` (default) | `--verify-while-joining=false` |
+|---|---|---|
+| What happens | The SHA256 is computed from the same bytes that are written to the finished file | The parts are joined first, then the finished file is read back and checked |
+| Disk work after downloading a 10 GB file | 10 GB read, 10 GB written | 20 GB read, 10 GB written |
+| Catches a bad download | Yes | Yes |
+| Catches a disk that stored the file wrongly | No | Often, see below |
+
+Either way, a file that doesn't match is deleted and reported as failed, and the
+next run downloads it again.
+
+**Leave it on** for normal use. It saves the most on hard drives and with files
+bigger than the free memory, where the second read really comes from the disk.
+
+**Turn it off** if you don't trust the disk, for example an old drive, a USB
+stick or a network share, and would rather wait longer to know what was stored.
+The check only tests the disk when the file is really read from it: a file that
+fits in the free memory may be read from there instead.
+
+```bash
+hfdownloader download owner/repo --verify-while-joining=false
+```
+
+To turn it off for good, put `"verify-while-joining": false` in the
+[config file](#configuration-file), or untick "Check large files while joining
+them" in the web UI's settings.
+
+**On a hard drive**, `--max-active 1` helps too: each file is downloaded, joined
+and checked before the next one starts, so the drive never works on two files at
+once. The connection is idle while a file is being joined.
 
 #### Proxy
 
@@ -268,6 +304,7 @@ hfdownloader serve [flags]
 | `--max-active` | | int | `3` | Max concurrent file downloads (per job) |
 | `--multipart-threshold` | | string | `32MiB` | Min size for multipart |
 | `--verify` | | string | `size` | Verification mode for files without a known SHA256: `none`, `size`, `etag`, `sha256` |
+| `--verify-while-joining` | | bool | `true` | Check a large file while its parts are joined, so the disk reads it once instead of twice. `=false` joins first, then reads the finished file back to check it (see [`download`](#checking-large-files-while-joining-them)) |
 | `--retries` | | int | `4` | Retry attempts (the count resets whenever an attempt makes progress) |
 | `--endpoint` | | string | | Custom HF endpoint |
 | `--auth-user` | | string | | Basic auth username (must be used with `--auth-pass`) |
@@ -935,7 +972,8 @@ Written by `config init`:
   "retries": 4,
   "stall-timeout": "60s",
   "token": "",
-  "verify": "size"
+  "verify": "size",
+  "verify-while-joining": true
 }
 ```
 
@@ -1010,7 +1048,7 @@ Command-line flags always win over the file. Besides the keys below, the file
 may hold `cache-dir`, `stall-timeout`, `link-mode` and (for `serve`)
 `export-dir`. Saving settings in the web UI rewrites only the keys it manages
 (`token`, `connections`, `max-active`, `multipart-threshold`, `verify`,
-`retries`, `endpoint`, `proxy`) and keeps everything else.
+`verify-while-joining`, `retries`, `endpoint`, `proxy`) and keeps everything else.
 
 ### JSON Format
 
@@ -1021,6 +1059,7 @@ may hold `cache-dir`, `stall-timeout`, `link-mode` and (for `serve`)
   "max-active": 3,
   "multipart-threshold": "32MiB",
   "verify": "size",
+  "verify-while-joining": true,
   "retries": 4,
   "backoff-initial": "400ms",
   "backoff-max": "10s",
@@ -1044,6 +1083,7 @@ connections: 8
 max-active: 3
 multipart-threshold: 32MiB
 verify: size
+verify-while-joining: true
 retries: 4
 backoff-initial: 400ms
 backoff-max: 10s

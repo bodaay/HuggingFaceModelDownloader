@@ -364,7 +364,7 @@ func TestLiveRendererSpeedDisplayByStatus(t *testing.T) {
 	}
 
 	// Merge/verify phases report processed bytes and now show speed and ETA.
-	for _, stage := range []string{"merge", "verify"} {
+	for _, stage := range []string{"merge", "merge+verify", "verify"} {
 		st := &fileState{
 			path:         "stage.bin",
 			total:        1000,

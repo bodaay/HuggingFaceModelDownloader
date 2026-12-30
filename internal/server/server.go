@@ -36,6 +36,7 @@ type Config struct {
 	MaxActive          int
 	MultipartThreshold string   // Minimum size for multipart download
 	Verify             string   // Verification mode: none, size, sha256
+	VerifyAfterJoining bool     // See hfdownloader.Settings.VerifyAfterJoining
 	Retries            int      // Number of retry attempts
 	AllowedOrigins     []string // CORS origins
 	// LinkMode is how HF cache entries refer to downloaded data (see

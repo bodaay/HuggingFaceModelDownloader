@@ -20,17 +20,18 @@ import (
 // DefaultConfig returns the default configuration.
 func DefaultConfig() map[string]any {
 	return map[string]any{
-		"cache-dir":           "", // Empty = use HF_HOME env or ~/.cache/huggingface
-		"connections":         8,
-		"max-active":          3,
-		"multipart-threshold": "32MiB",
-		"verify":              "size",
-		"retries":             4,
-		"backoff-initial":     "400ms",
-		"backoff-max":         "10s",
-		"stall-timeout":       "60s",
-		"link-mode":           "auto",
-		"token":               "",
+		"cache-dir":            "", // Empty = use HF_HOME env or ~/.cache/huggingface
+		"connections":          8,
+		"max-active":           3,
+		"multipart-threshold":  "32MiB",
+		"verify":               "size",
+		"verify-while-joining": true,
+		"retries":              4,
+		"backoff-initial":      "400ms",
+		"backoff-max":          "10s",
+		"stall-timeout":        "60s",
+		"link-mode":            "auto",
+		"token":                "",
 	}
 }
 

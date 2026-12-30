@@ -74,7 +74,8 @@ type fileState struct {
 	err    string
 
 	// stage is a sub-state of "downloading" once bytes stop flowing:
-	// "merge" (assembling parts), "verify" (hashing) or "retry".
+	// "merge" (assembling parts), "merge+verify" (hashing them in the same
+	// pass), "verify" (hashing) or "retry".
 	stage      string
 	stageBytes int64
 
@@ -313,6 +314,8 @@ func (lr *LiveRenderer) apply(ev hfdownloader.ProgressEvent) {
 		newStage := "merge"
 		if ev.Event == "file_verify" {
 			newStage = "verify"
+		} else if ev.Message == "verifying" {
+			newStage = "merge+verify"
 		}
 		if fs.stage != newStage {
 			// New stage phase: measure its throughput from a clean sample set.
@@ -392,6 +395,8 @@ func (lr *LiveRenderer) logPlain(ev hfdownloader.ProgressEvent) {
 			verb := "assembling"
 			if ev.Event == "file_verify" {
 				verb = "verifying"
+			} else if ev.Message == "verifying" {
+				verb = "assembling and verifying"
 			}
 			fmt.Printf("%s: %s\n", verb, ev.Path)
 		}
@@ -767,7 +772,7 @@ func renderFileRow(fs *fileState, lay rowLayout, lr *LiveRenderer) string {
 	}
 	checking := fs.status == "checking"
 	checkingProgress := checking && fs.stageBytes > 0 && fs.total > 0
-	stagePhase := fs.status == "downloading" && (fs.stage == "merge" || fs.stage == "verify")
+	stagePhase := fs.status == "downloading" && (fs.stage == "merge" || fs.stage == "merge+verify" || fs.stage == "verify")
 	var bar, progTxt string
 	switch {
 	case checkingProgress:
@@ -795,8 +800,11 @@ func renderFileRow(fs *fileState, lay rowLayout, lr *LiveRenderer) string {
 		progTxt = fmt.Sprintf(" %s/%s %s", humanBytes(fs.bytes), humanBytes(fs.total), percent(p))
 		if stagePhase {
 			verb := "verifying"
-			if fs.stage == "merge" {
+			switch fs.stage {
+			case "merge":
 				verb = "merging"
+			case "merge+verify":
+				verb = "merging+verifying"
 			}
 			progTxt = fmt.Sprintf(" %s %s", verb, percent(p))
 		}

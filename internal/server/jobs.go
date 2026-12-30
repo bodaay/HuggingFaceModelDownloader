@@ -593,6 +593,7 @@ func (m *JobManager) runJob(job *Job) {
 		Token:              cfg.Token,
 		MultipartThreshold: cfg.MultipartThreshold,
 		Verify:             cfg.Verify,
+		VerifyAfterJoining: cfg.VerifyAfterJoining,
 		Retries:            cfg.Retries,
 		BackoffInitial:     "400ms",
 		BackoffMax:         "10s",
@@ -663,6 +664,8 @@ func (m *JobManager) runJob(job *Job) {
 			stage, verb := "assembling", "Assembling"
 			if evt.Event == "file_verify" {
 				stage, verb = "verifying", "Verifying"
+			} else if evt.Message == "verifying" {
+				verb = "Assembling and verifying"
 			}
 			if f := findFile(evt.Path); f != nil {
 				f.Status = stage

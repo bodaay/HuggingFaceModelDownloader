@@ -374,3 +374,41 @@ func TestSignalContext(t *testing.T) {
 	// Cancel should work without panic
 	cancel()
 }
+
+// verify-while-joining is on unless the config file or the flag turns it off,
+// and the flag wins.
+func TestVerifyWhileJoiningOption(t *testing.T) {
+	for _, tt := range []struct {
+		name, config string
+		args         []string
+		wantAfter    bool
+	}{
+		{"default", `{}`, nil, false},
+		{"config off", `{"verify-while-joining": false}`, nil, true},
+		{"config on", `{"verify-while-joining": true}`, nil, false},
+		{"flag off", `{}`, []string{"--verify-while-joining=false"}, true},
+		{"flag on beats config off", `{"verify-while-joining": false}`, []string{"--verify-while-joining"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hfd.json")
+			if err := os.WriteFile(path, []byte(tt.config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := newDownloadCmd(context.Background(), &RootOpts{})
+			if err := cmd.ParseFlags(tt.args); err != nil {
+				t.Fatal(err)
+			}
+			on, err := cmd.Flags().GetBool("verify-while-joining")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := &hfdownloader.Settings{VerifyAfterJoining: !on} // as PreRunE does
+			if err := applySettingsDefaults(cmd, &RootOpts{Config: path}, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if cfg.VerifyAfterJoining != tt.wantAfter {
+				t.Errorf("VerifyAfterJoining = %v, want %v", cfg.VerifyAfterJoining, tt.wantAfter)
+			}
+		})
+	}
+}

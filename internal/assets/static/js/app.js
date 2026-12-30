@@ -1888,6 +1888,7 @@
       $('#maxActive').value = data.maxActive || 3;
       $('#retries').value = data.retries || 4;
       $('#verify').value = data.verify || 'size';
+      $('#verifyWhileJoining').checked = data.verifyWhileJoining !== false;
       $('#endpoint').value = data.endpoint || '';
 
       // Load proxy settings
@@ -1934,6 +1935,7 @@
       maxActive: parseInt($('#maxActive')?.value) || 3,
       retries: parseInt($('#retries')?.value) || 4,
       verify: $('#verify')?.value || 'size',
+      verifyWhileJoining: $('#verifyWhileJoining')?.checked ?? true,
       endpoint: $('#endpoint')?.value || ''
     };
 

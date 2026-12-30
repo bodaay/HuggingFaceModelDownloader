@@ -123,6 +123,10 @@ the remaining files:
   - "etag" / "sha256": Fetch the server's content hash via HEAD and verify it,
     falling back to a size check when the server exposes no hash.
 
+A multipart file is checked while its parts are joined, which saves reading it
+a second time. Set VerifyAfterJoining to join first and then check the finished
+file as it reads back from the disk.
+
 # Concurrency
 
 Two levels of concurrency are configurable:

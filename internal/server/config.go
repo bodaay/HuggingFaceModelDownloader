@@ -24,6 +24,7 @@ type ConfigFile struct {
 	MaxActive          int          `json:"max-active,omitempty" yaml:"max-active,omitempty"`
 	MultipartThreshold string       `json:"multipart-threshold,omitempty" yaml:"multipart-threshold,omitempty"`
 	Verify             string       `json:"verify,omitempty" yaml:"verify,omitempty"`
+	VerifyWhileJoining *bool        `json:"verify-while-joining,omitempty" yaml:"verify-while-joining,omitempty"` // nil = true
 	Retries            int          `json:"retries,omitempty" yaml:"retries,omitempty"`
 	Endpoint           string       `json:"endpoint,omitempty" yaml:"endpoint,omitempty"`
 	BackoffInitial     string       `json:"backoff-initial,omitempty" yaml:"backoff-initial,omitempty"`
@@ -239,6 +240,9 @@ func ApplyConfigToServer(serverCfg *Config) error {
 	}
 	if serverCfg.Verify == "" && fileCfg.Verify != "" {
 		serverCfg.Verify = fileCfg.Verify
+	}
+	if fileCfg.VerifyWhileJoining != nil {
+		serverCfg.VerifyAfterJoining = !*fileCfg.VerifyWhileJoining
 	}
 	if serverCfg.Retries == 0 && fileCfg.Retries > 0 {
 		serverCfg.Retries = fileCfg.Retries

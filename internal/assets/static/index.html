@@ -703,6 +703,14 @@
                   <option value="sha256">SHA-256 (secure)</option>
                   <option value="none">None</option>
                 </select>
+                <p class="form-hint">For files without a known SHA-256, mostly small ones. Large files are always checked.</p>
+              </div>
+              <div class="form-group">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="verifyWhileJoining" checked>
+                  <span>Check large files while joining them (recommended)</span>
+                </label>
+                <p class="form-hint">Large files download in parts. On: each file is checked as its parts are joined, so the disk reads it once instead of twice. Off: it is joined first, then read back from the disk and checked, which takes longer. Turn it off if you don't trust the disk.</p>
               </div>
             </div>
           </div>

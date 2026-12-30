@@ -468,14 +468,15 @@ queued ─────► running ─────► completed
 
 While a job is `running`, `progress.activity` describes anything other than
 bytes flowing — assembling a multipart file, verifying its SHA256, or retrying
-a stalled or dropped transfer (e.g. `"Verifying model.gguf (45%)"`). It is
+a stalled or dropped transfer (e.g. `"Assembling and verifying model.gguf (45%)"`). It is
 omitted when empty.
 
 `progress.bytesPerSecond` is computed by the server (a moving average sampled
 about once a second) and is reset to `0` when the job ends.
 
 Per-file `status` values: `pending` (planned), `active` (downloading),
-`assembling` (joining multipart chunks), `verifying` (hashing), `complete`,
+`assembling` (joining multipart chunks, and by default hashing them in the same
+pass), `verifying` (hashing the finished file), `complete`,
 and `skipped` (already present in the cache).
 
 ---
@@ -496,6 +497,7 @@ Get current server settings.
   "maxActive": 3,
   "multipartThreshold": "32MiB",
   "verify": "size",
+  "verifyWhileJoining": true,
   "retries": 4,
   "endpoint": "https://hf-mirror.com",
   "storageMode": "cache",
@@ -549,6 +551,7 @@ All fields are optional; only the fields present are changed.
 | `maxActive` | integer | 1–32 | Max concurrent file downloads per job |
 | `multipartThreshold` | string | size such as `32MiB`, `512KB`, `1GiB` | Min size for multipart |
 | `verify` | string | `none`, `size`, `etag`, `sha256` | Verification for files without a known SHA256 |
+| `verifyWhileJoining` | boolean | | Check a large file while its parts are joined (`true`, the default), or read the finished file back to check it (`false`). See [CLI.md](CLI.md#checking-large-files-while-joining-them) |
 | `retries` | integer | 0–20 | Retry attempts (`0` is accepted but leaves the value unchanged) |
 | `endpoint` | string | `http://` or `https://` URL, or `""` | Custom Hub endpoint (`""` restores the default) |
 | `proxy` | object | | `url`, `username`, `password`, `noProxy`, `noEnvProxy`, `insecureSkipVerify`; only fields present are changed. An empty `url` removes the proxy |
@@ -567,7 +570,8 @@ An invalid value rejects the whole request with `400`:
 
 Changes apply immediately to new jobs and are saved to the config file
 (`configFile`). Only the keys the API manages are rewritten (`token`,
-`connections`, `max-active`, `multipart-threshold`, `verify`, `retries`,
+`connections`, `max-active`, `multipart-threshold`, `verify`,
+`verify-while-joining`, `retries`,
 `endpoint`, `proxy`); other keys in the file (`cache-dir`, `backoff-*`,
 `link-mode`, ...) are kept.
 

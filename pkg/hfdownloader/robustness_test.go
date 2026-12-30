@@ -87,7 +87,7 @@ func TestDownload_PermanentStatusFailsFast(t *testing.T) {
 				it := PlanItem{RelativePath: "file.bin", URL: srv.URL + "/f", Size: 40000, AcceptRanges: true}
 				var err error
 				if multipart {
-					err = downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {})
+					_, err = downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {})
 				} else {
 					err = downloadSingle(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {})
 				}
@@ -126,7 +126,7 @@ func TestDownloadMultipart_RefusedOnResume(t *testing.T) {
 	}
 	cfg := Settings{Concurrency: 4, Retries: 4, BackoffInitial: "1ms"}
 	it := PlanItem{RelativePath: "file.bin", URL: srv.URL + "/f", Size: 40000, AcceptRanges: true}
-	err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {})
+	_, err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {})
 	if !errors.Is(err, ErrUnauthorized) {
 		t.Errorf("err = %v, want errors.Is ErrUnauthorized", err)
 	}
@@ -160,7 +160,7 @@ func TestDownloadMultipart_OthersStartAfterTemporaryError(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "file.bin")
 	cfg := Settings{Concurrency: 4, Retries: 4, BackoffInitial: "300ms"}
 	it := PlanItem{RelativePath: "file.bin", URL: srv.URL + "/f", Size: 40000, AcceptRanges: true}
-	if err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {}); err != nil {
+	if _, err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {}); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(dst); !bytes.Equal(got, full) {
@@ -188,7 +188,7 @@ func TestDownloadMultipart_FallsBackWhenRangeIgnored(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "file.bin")
 	it := PlanItem{RelativePath: "file.bin", URL: srv.URL + "/f", Size: int64(len(full)), AcceptRanges: true}
 	cfg := Settings{Concurrency: 4, Retries: 2, BackoffInitial: "1ms"}
-	if err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {}); err != nil {
+	if _, err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, func(ProgressEvent) {}); err != nil {
 		t.Fatalf("downloadMultipart: %v", err)
 	}
 	got, _ := os.ReadFile(dst)
@@ -218,7 +218,7 @@ func TestDownloadMultipart_ClampsOverlongPart(t *testing.T) {
 
 	dst := filepath.Join(t.TempDir(), "file.bin")
 	it := PlanItem{RelativePath: "file.bin", URL: srv.URL + "/f", Size: int64(len(full)), AcceptRanges: true}
-	if err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, Settings{Concurrency: 4, Retries: 1}, it, dst, func(ProgressEvent) {}); err != nil {
+	if _, err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, Settings{Concurrency: 4, Retries: 1}, it, dst, func(ProgressEvent) {}); err != nil {
 		t.Fatalf("downloadMultipart: %v", err)
 	}
 	got, _ := os.ReadFile(dst)
@@ -290,6 +290,7 @@ type fakeHub struct {
 	treeAcceptSHA bool
 	fileAcceptSHA bool
 	fileDelay     time.Duration // delay before serving file bodies
+	corrupt       bool          // serve file bodies with one byte changed
 
 	mu    sync.Mutex
 	paths []string
@@ -330,6 +331,10 @@ func (h *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.Method == http.MethodGet {
 			time.Sleep(h.fileDelay)
+		}
+		if h.corrupt {
+			data = bytes.Clone(data)
+			data[len(data)/2] ^= 1
 		}
 		http.ServeContent(w, r, path, time.Time{}, bytes.NewReader(data))
 	default:
@@ -417,6 +422,72 @@ func TestDownload_DuplicateContentFiles(t *testing.T) {
 	}
 	if n := hub.requested("HEAD /o/r/resolve/"); n > 2 { // 1 file download + 1 pin probe
 		t.Errorf("identical content downloaded more than once (%d HEADs)", n)
+	}
+}
+
+// TestDownload_VerifyWhileJoining: a multipart file is checked in the same pass
+// that joins it (default), or by reading the finished file back when
+// VerifyAfterJoining is set (github #104). Both must catch a wrong byte and
+// leave nothing of the bad file behind.
+func TestDownload_VerifyWhileJoining(t *testing.T) {
+	data := testPayload(300000)
+	for _, tc := range []struct{ after, corrupt bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		t.Run(fmt.Sprintf("after=%v corrupt=%v", tc.after, tc.corrupt), func(t *testing.T) {
+			hub := &fakeHub{
+				commit:        "0123456789abcdef0123456789abcdef01234567",
+				files:         map[string][]byte{"model.bin": data},
+				treeAcceptSHA: true, fileAcceptSHA: true, corrupt: tc.corrupt,
+			}
+			srv := httptest.NewServer(hub)
+			defer srv.Close()
+
+			var mu sync.Mutex
+			joined, joinedAndVerified, verified := 0, 0, 0
+			cache := t.TempDir()
+			cfg := Settings{
+				Endpoint: srv.URL, CacheDir: cache, Concurrency: 4, MaxActiveDownloads: 1,
+				MultipartThreshold: "64KiB", Retries: 1, Verify: "none", NoManifest: true,
+				VerifyAfterJoining: tc.after,
+			}
+			err := Download(context.Background(), Job{Repo: "o/r"}, cfg, func(ev ProgressEvent) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case ev.Event == "file_verify":
+					verified++
+				case ev.Event == "file_assemble" && ev.Message == "verifying":
+					joinedAndVerified++
+				case ev.Event == "file_assemble":
+					joined++
+				}
+			})
+
+			if tc.after && (joined == 0 || verified == 0 || joinedAndVerified != 0) {
+				t.Errorf("events: joined=%d verified=%d both=%d, want a join and then a check", joined, verified, joinedAndVerified)
+			}
+			if !tc.after && (joinedAndVerified == 0 || verified != 0 || joined != 0) {
+				t.Errorf("events: joined=%d verified=%d both=%d, want both in one pass", joined, verified, joinedAndVerified)
+			}
+
+			blobs := filepath.Join(cache, "hub", "models--o--r", "blobs")
+			left, _ := os.ReadDir(blobs)
+			if tc.corrupt {
+				var ve *VerificationError
+				if !errors.As(err, &ve) || ve.Path != "model.bin" || ve.Method != "sha256" || ve.Actual == ve.Expected {
+					t.Fatalf("err = %v, want a sha256 *VerificationError for model.bin", err)
+				}
+				if len(left) != 0 {
+					t.Errorf("bad file left behind: %v", left)
+				}
+				return
+			}
+			if err != nil || len(left) != 1 {
+				t.Fatalf("err = %v, blobs = %v; want one good blob", err, left)
+			}
+			if got, err := os.ReadFile(filepath.Join(blobs, left[0].Name())); err != nil || !bytes.Equal(got, data) {
+				t.Errorf("content differs (err %v)", err)
+			}
+		})
 	}
 }
 

@@ -136,3 +136,57 @@ func TestSetConfigPath_ReadsAndSavesThere(t *testing.T) {
 		t.Errorf("configFile = %q, err = %v; want %q", got.ConfigFile, err, path)
 	}
 }
+
+// The web UI's "check while joining" setting is on by default, is saved to the
+// config file, and is read back from there at the next start.
+func TestSettings_VerifyWhileJoining(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hfd.json")
+	SetConfigPath(path)
+	t.Cleanup(func() { SetConfigPath("") })
+	srv := newTestServer()
+
+	get := func() bool {
+		w := httptest.NewRecorder()
+		srv.handleGetSettings(w, httptest.NewRequest("GET", "/api/settings", nil))
+		var got map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		on, ok := got["verifyWhileJoining"].(bool)
+		if !ok {
+			t.Fatalf("verifyWhileJoining missing: %s", w.Body)
+		}
+		return on
+	}
+	post := func(body string) {
+		w := httptest.NewRecorder()
+		srv.handleUpdateSettings(w, httptest.NewRequest("POST", "/api/settings", bytes.NewBufferString(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+	}
+
+	if !get() {
+		t.Error("want it on by default")
+	}
+	for _, step := range []struct {
+		body string
+		on   bool
+	}{
+		{`{"verifyWhileJoining": false}`, false},
+		{`{"connections": 4}`, false}, // other settings leave it alone
+		{`{"verifyWhileJoining": true}`, true},
+	} {
+		post(step.body)
+		if got := get(); got != step.on {
+			t.Errorf("after %s: %v, want %v", step.body, got, step.on)
+		}
+		if got := !srv.jobs.snapshotConfig().VerifyAfterJoining; got != step.on {
+			t.Errorf("after %s: new jobs use %v, want %v", step.body, got, step.on)
+		}
+		var cfg Config
+		if err := ApplyConfigToServer(&cfg); err != nil || !cfg.VerifyAfterJoining != step.on {
+			t.Errorf("after %s and a restart: %v (err %v), want %v", step.body, !cfg.VerifyAfterJoining, err, step.on)
+		}
+	}
+}
